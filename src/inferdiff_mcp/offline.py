@@ -6,9 +6,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 import os
 from pathlib import Path
-from shutil import copyfile
 import stat
-from tempfile import TemporaryDirectory
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -113,43 +111,18 @@ def _breach(name: str, finding: Finding) -> dict[str, str]:
     return {"trace": name, "detector_id": finding.detector_id, "code": finding.code, "severity": finding.severity}
 
 
-def _native_diff(run_replay: Callable[..., Any], current: dict[str, Path], baseline: dict[str, Path],
-                 observe: Callable[[TraceDocument], None]) -> dict[str, list[dict[str, str]]]:
-    sections: dict[str, list[dict[str, str]]] = {section: [] for section in _DIFF_SECTIONS}
-    names = {name: f"{index:08d}{TRACE_SUFFIX}" for index, name in enumerate(sorted(current.keys() | baseline.keys()))}
-    if not names:
-        return sections
-    originals = {alias: name for name, alias in names.items()}
-
-    # The native API traverses its own inputs. Stage the vetted paths in a private
-    # directory so its traversal is limited to these regular files and names.
-    with TemporaryDirectory(prefix="inferdiff-mcp-replay-") as directory:
-        root = Path(directory)
-        for bundle, files in (("current", current), ("baseline", baseline)):
-            target = root / bundle
-            target.mkdir()
-            for name, source in files.items():
-                copyfile(source, target / names[name])
-
-        if current and baseline:
-            report = run_replay(root / "current", baseline=root / "baseline")
-            for section, breaches in report.regression.sections():
-                sections[section] = [_breach(originals[entry.trace], entry.finding) for entry in breaches
-                                     if entry.finding.severity in _BREACH_SEVERITIES]
-        else:
-            bundle, section = ("current", "NEW_BREACHES") if current else ("baseline", "FIXED_BREACHES")
-            report = run_replay(root / bundle)
-            sections[section] = [_breach(originals[trace.name], finding) for trace in report.traces
-                                 for finding in trace.findings if finding.severity in _BREACH_SEVERITIES]
-        for trace in (*report.traces, *report.baseline_traces):
-            observe(trace.doc)
-    return sections
-
-
 def _audit_diff(current: dict[str, Path], baseline: dict[str, Path],
                 observe: Callable[[TraceDocument], None]) -> dict[str, list[dict[str, str]]]:
     from inferdiff.detectors import audit_trace, detect_d5
     from inferdiff.schema import load_trace
+
+    try:
+        from inferdiff.detectors import detect_d8_pair
+        from inferdiff.replay import ReplayRegression, _compare_trace_findings
+    except ImportError:
+        regression = None
+    else:
+        regression = ReplayRegression()
 
     def load(path: Path | None) -> TraceDocument | None:
         if path is None:
@@ -158,27 +131,38 @@ def _audit_diff(current: dict[str, Path], baseline: dict[str, Path],
         observe(doc)
         return doc
 
-    def counts(doc: TraceDocument | None) -> Counter[tuple[str, str, str, int]]:
+    def counts(findings: list[Finding]) -> Counter[tuple[str, str, str, int]]:
         breaches = Counter()
-        if doc is not None:
-            for finding in audit_trace(doc):
-                if finding.severity in _BREACH_SEVERITIES:
-                    # D1 may report one breach per tool call. Match its stable
-                    # tool index across traces, independent of streamed chunks.
-                    index = finding.evidence.get("tool_index") if finding.detector_id == "D1" else None
-                    breaches[finding.detector_id, finding.code, finding.severity, index if type(index) is int else -1] += 1
+        for finding in findings:
+            if finding.severity in _BREACH_SEVERITIES:
+                # D1 may report one breach per tool call. Match its stable
+                # tool index across traces, independent of streamed chunks.
+                index = finding.evidence.get("tool_index") if finding.detector_id == "D1" else None
+                breaches[finding.detector_id, finding.code, finding.severity, index if type(index) is int else -1] += 1
         return breaches
 
     sections: dict[str, list[dict[str, str]]] = {section: [] for section in _DIFF_SECTIONS}
     for name in sorted(current.keys() | baseline.keys()):
         before, after = load(baseline.get(name)), load(current.get(name))
-        old, new = counts(before), counts(after)
-        for section, breaches in zip(_DIFF_SECTIONS, (new - old, old - new, old & new)):
-            sections[section].extend({"trace": name, "detector_id": detector_id, "code": code, "severity": severity}
-                                     for detector_id, code, severity, _ in breaches.elements())
+        old_findings = audit_trace(before) if before is not None else []
+        new_findings = audit_trace(after) if after is not None else []
+        if regression is not None:
+            _compare_trace_findings(regression, name, old_findings, new_findings)
+        else:
+            old, new = counts(old_findings), counts(new_findings)
+            for section, breaches in zip(_DIFF_SECTIONS, (new - old, old - new, old & new)):
+                sections[section].extend({"trace": name, "detector_id": detector_id, "code": code, "severity": severity}
+                                         for detector_id, code, severity, _ in breaches.elements())
         if before is not None and after is not None:
-            sections["NEW_BREACHES"].extend(_breach(name, finding) for finding in detect_d5(before, after)
+            pairs = detect_d5(before, after)
+            if regression is not None:
+                pairs += detect_d8_pair(before, after)
+            sections["NEW_BREACHES"].extend(_breach(name, finding) for finding in pairs
                                             if finding.severity in _BREACH_SEVERITIES)
+    if regression is not None:
+        for section, breaches in regression.sections():
+            sections[section].extend(_breach(entry.trace, entry.finding) for entry in breaches
+                                     if entry.finding.severity in _BREACH_SEVERITIES)
     return sections
 
 
@@ -192,12 +176,7 @@ def replay_trace_bundle(path: Path, baseline_dir: Path | None, *, collect_secret
         secrets.update(collect_secrets((doc.header.request, doc.header.response_meta, doc.summary.assembled,
                                        [(frame.norm, frame.raw_wire) for frame in doc.frames])))
 
-    try:
-        from inferdiff.replay import run_replay
-    except ImportError:
-        sections = _audit_diff(current, baseline, observe)
-    else:
-        sections = _native_diff(run_replay, current, baseline, observe)
+    sections = _audit_diff(current, baseline, observe)
     for entries in sections.values():
         entries.sort(key=lambda entry: (entry["trace"], entry["detector_id"], entry["code"], entry["severity"]))
     return sections

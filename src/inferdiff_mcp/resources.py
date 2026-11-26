@@ -6,14 +6,15 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
-from shutil import copyfileobj
 import stat
-from tempfile import TemporaryDirectory
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TYPE_CHECKING
 from urllib.parse import quote, unquote
 
 from .offline import TRACE_SUFFIX, _is_link, iter_trace_files
 from .tools import _Redactor, _audit_data, _collect_secrets, _collect_trace_secrets
+
+if TYPE_CHECKING:
+    from inferdiff.schema import TraceDocument
 
 
 _PREFIX = "inferdiff://traces/"
@@ -35,16 +36,87 @@ def _relative_parts(relative: str) -> list[str]:
     return parts
 
 
-def _load_open_trace(source: BinaryIO) -> Any:
-    from inferdiff.schema import load_trace
+def _load_open_trace(source: BinaryIO) -> TraceDocument:
+    from inferdiff import schema
 
-    # Both supported versions expose a path-based parser. Give it a private
-    # copy of the opened file so it cannot reopen a newly redirected path.
-    with TemporaryDirectory(prefix="inferdiff-mcp-resource-") as directory:
-        snapshot = Path(directory) / ("resource" + TRACE_SUFFIX)
-        with snapshot.open("wb") as destination:
-            copyfileobj(source, destination)
-        return load_trace(snapshot)
+    # The upstream loader only takes filenames. Decode the confined open
+    # handle directly so an unredacted trace never needs a disk snapshot.
+    records = [schema.strict_json_loads(line) for raw in source if (line := raw.decode("utf-8").strip())]
+    if len(records) < 2 or any(not isinstance(record, dict) for record in records):
+        raise schema.TraceSchemaError("Expected trace header, frames, and summary.")
+    header, *frames, summary = records
+    if (header.get("type") != "header" or header.get("schema_version") != schema.SCHEMA_VERSION
+            or summary.get("type") != "summary"):
+        raise schema.TraceSchemaError("Invalid trace header or summary.")
+
+    def fields(record: dict[str, Any], required: dict[str, type]) -> dict[str, Any]:
+        return {name: schema._require_type(record, name, kind, "trace resource") for name, kind in required.items()}
+
+    def optional(record: dict[str, Any], allowed: dict[str, type]) -> None:
+        fields(record, {name: kind for name, kind in allowed.items() if record.get(name) is not None})
+
+    header_fields = fields(header, {
+        "trace_id": str, "recorded_at_utc": str, "dialect": str, "request": dict, "response_meta": dict,
+    })
+    label = header.get("label", "")
+    dialect = header_fields["dialect"]
+    if not isinstance(label, str) or dialect not in schema.VALID_DIALECTS:
+        raise schema.TraceSchemaError("Invalid trace label or dialect.")
+    request = header_fields["request"]
+    optional(request, {"body": dict, "effective_params": dict})
+    if "url" in request:
+        fields(request, {"url": str})
+    if not request.get("effective_params") and isinstance(request.get("body"), dict):
+        request["effective_params"] = schema.extract_effective_params(request["body"], dialect)
+    optional(request.get("effective_params") or {}, {"stop_conditions": list})
+    fields(header_fields["response_meta"], {"status_code": int})
+
+    summary_fields = fields(summary, {"eof_clean": bool, "total_frames": int, "timing": dict, "assembled": dict})
+    if summary_fields["total_frames"] != len(frames) or any(
+        value is not None and not schema.is_finite_number(value) for value in summary_fields["timing"].values()
+    ):
+        raise schema.TraceSchemaError("Invalid trace frame count or timing.")
+    assembled = summary_fields["assembled"]
+    optional(assembled, {
+        "content_text": str, "reasoning_text": str, "finish_reason": str, "terminal_status": str,
+        "tool_calls": list, "reported_usage": dict, "protocol_violations": list,
+        "content_utf8_bytes": int, "observed_delta_frames": int,
+    })
+    if any(not schema.is_finite_number(assembled[key]) or assembled[key] < 0
+           for key in ("content_utf8_bytes", "observed_delta_frames") if assembled.get(key) is not None):
+        raise schema.TraceSchemaError("Invalid trace payload counts.")
+    for tool_call in assembled.get("tool_calls") or []:
+        if not isinstance(tool_call, dict):
+            raise schema.TraceSchemaError("Invalid trace tool call.")
+        optional(tool_call, {"raw_arguments": str, "name": str, "json_valid": bool})
+
+    validate_backend = getattr(schema, "validate_backend_probe", None)
+    for record in (header, summary):
+        optional(record, {"backend_probe": dict})
+        if validate_backend is not None:
+            validate_backend(record.get("backend_probe"), "trace resource")
+
+    trace_frames = []
+    for seq, record in enumerate(frames):
+        frame = fields(record, {
+            "seq": int, "t_rel_ms": float, "dt_ms": float, "raw_wire": str, "is_done_sentinel": bool, "norm": dict,
+        })
+        if record.get("type") != "frame" or frame["seq"] != seq:
+            raise schema.TraceSchemaError("Invalid trace frame sequence.")
+        optional(record, {"sse_event": str, "parse_error": str})
+        norm = frame["norm"]
+        optional(norm, {"tool_deltas": list, "usage": dict})
+        if any(not isinstance(delta, dict) for delta in norm.get("tool_deltas") or []):
+            raise schema.TraceSchemaError("Invalid trace tool delta.")
+        trace_frames.append(schema.TraceFrame(
+            **frame, sse_event=record.get("sse_event"), parse_error=record.get("parse_error"),
+        ))
+
+    return schema.TraceDocument(
+        header=schema.TraceHeader(**header_fields, label=label, backend_probe=header.get("backend_probe")),
+        frames=trace_frames,
+        summary=schema.TraceSummary(**summary_fields, backend_probe=summary.get("backend_probe")),
+    )
 
 
 def _windows_open_path(source: BinaryIO) -> Path:
@@ -65,7 +137,7 @@ def _windows_open_path(source: BinaryIO) -> Path:
     return Path(name.removeprefix("\\\\?\\"))
 
 
-def _load_confined_trace(root: Path, parts: list[str]) -> Any:
+def _load_confined_trace(root: Path, parts: list[str]) -> TraceDocument:
     if os.name == "nt":
         # Reject junctions, symlinks and devices. Check the opened handle too,
         # in case a directory entry changed after we checked its attributes.

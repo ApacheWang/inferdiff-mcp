@@ -6,6 +6,7 @@ import contextvars
 from dataclasses import replace
 import html
 import importlib
+import inspect
 import ipaddress
 import json
 import math
@@ -20,9 +21,15 @@ from typing import Any
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit, urlunsplit
 
 from .offline import PROBE_CATALOG, replay_trace_bundle
+from .sse import SSE_DIALECTS, audit_sse_text
 
 
 _PROFILES = ("quick", "full", "relay")
+_PROTOCOL_AUTH = {
+    "openai": ("Authorization", ("OPENAI_API_KEY",)),
+    "anthropic": ("x-api-key", ("ANTHROPIC_API_KEY",)),
+    "gemini": ("x-goog-api-key", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+}
 _GRADE_ORDER = {grade: index for index, grade in enumerate(("A+", "A", "B", "C", "F"))}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _URL_TEXT = re.compile(r"https?://[^\s<>\"'`\\|]+", re.IGNORECASE)
@@ -33,16 +40,17 @@ _CREDENTIAL_FIELD = re.compile(
 )
 _AUTH_TEXT = re.compile(r"(?i)\b(?:bearer|basic)[ \t]+([A-Za-z0-9._~+/=%-]+)")
 _SECRET_SHAPES = re.compile(
-    r"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}\b|\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}\b|"
+    r"\bsk-[A-Za-z0-9_-]+|\b(?:rk|pk)-[A-Za-z0-9_-]{12,}\b|\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}\b|"
     r"\bAIza[A-Za-z0-9_-]{20,}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\bAKIA[A-Z0-9]{16}\b|"
     r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"
 )
 _SECRET_ASSIGNMENT = re.compile(
-    r"(?i)(?<![\w-])((?:x-(?:openai-|goog-)?)?api[-_]?key|(?:proxy-)?authorization|"
-    r"(?:access|auth|refresh|session|id)?[-_]?token|secret|password|passwd|cookie)"
-    r"([\"']?\s*[:=]\s*)(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"'`<>&;,}{\[\]]+)"
+    r"(?i)((?<![\w-])(?:(?:x-(?:openai-|goog-)?)?api[-_]?key|(?:proxy-)?authorization|"
+    r"(?:access|auth|refresh|session|id)?[-_]?token|secret|password|passwd|cookie)|[?&]key)"
+    r"([\"']?\s*[:=]\s*)(\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'[^'\r\n]*'|[^\s\"'`<>&;,}{\[\]]+)"
 )
 _REDACTED = "[redacted]"
+_AMBIENT_KEY_NAMES = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
 
 
 def _string(description: str, **constraints: Any) -> dict[str, Any]:
@@ -53,6 +61,10 @@ _URL = _string("HTTP(S) endpoint base URL or full streaming route, for example /
 _MODEL = _string("Requested model ID. Omit to let inferdiff discover a model from the endpoint.")
 _PROFILE = _string("Canary profile. quick runs the core checks, full runs all standard checks, relay targets relay behavior.",
                    enum=list(_PROFILES), default="quick")
+_PROTOCOL = _string(
+    "Streaming protocol. Anthropic runs C9 and Gemini runs C10 with an inferdiff build that supports them.",
+    enum=list(_PROTOCOL_AUTH), default="openai",
+)
 _ENV_KEY = _string("Name of the server environment variable containing the API key. Prefer this over api_key.",
                    pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RAW_KEY = _string("Explicit API key as a compatibility fallback. Prefer api_key_env to keep it out of client context.",
@@ -83,7 +95,8 @@ _TOOLS = [
         "name": "doctor_endpoint",
         "description": "Run inferdiff's live streaming contract canaries. Return the Wire Health Grade, P0 breaches, checks, and timing.",
         "inputSchema": _schema({
-            "url": _URL, "model": _MODEL, "profile": _PROFILE, "api_key_env": _ENV_KEY, "api_key": _RAW_KEY,
+            "url": _URL, "model": _MODEL, "profile": _PROFILE, "protocol": _PROTOCOL,
+            "api_key_env": _ENV_KEY, "api_key": _RAW_KEY,
             "report_path": _string("Optional destination for a redacted HTML report, ending in .html."),
         }, ["url"], ""),
     },
@@ -92,7 +105,7 @@ _TOOLS = [
         "description": "Compare two live targets for observed model and fingerprint changes, finish-reason drift, TTFT, and protocol breaches.",
         "inputSchema": _schema({
             "url_a": _URL, "url_b": _URL, "model": _MODEL, "model_a": _MODEL, "model_b": _MODEL,
-            "profile": _PROFILE, "api_key_env": _ENV_KEY, "api_key": _RAW_KEY,
+            "profile": _PROFILE, "protocol": _PROTOCOL, "api_key_env": _ENV_KEY, "api_key": _RAW_KEY,
             "api_key_env_a": _ENV_KEY, "api_key_env_b": _ENV_KEY, "api_key_a": _RAW_KEY, "api_key_b": _RAW_KEY,
         }, ["url_a", "url_b"], "", "_a", "_b"),
     },
@@ -100,6 +113,14 @@ _TOOLS = [
         "name": "audit_trace_file",
         "description": "Audit a local inferdiff trace offline and return P0/P1 findings and frame statistics.",
         "inputSchema": _schema({"trace_path": _TRACE}, ["trace_path"]),
+    },
+    {
+        "name": "audit_sse_text",
+        "description": "Audit pasted SSE or trace JSONL offline. Return protocol findings and a redacted issue report.",
+        "inputSchema": _schema({
+            "text": _string("Raw SSE text or the contents of an inferdiff .trace.jsonl recording."),
+            "dialect": _string("Stream dialect or auto to detect it from the recording.", enum=list(SSE_DIALECTS), default="auto"),
+        }, ["text"]),
     },
     {
         "name": "export_issue_report",
@@ -145,8 +166,11 @@ def _url_secrets(url: str) -> set[str]:
         return set()
     secret_values: set[str] = set()
     for query in (parsed.query, parsed.query.replace(";", "&")):
-        secret_values.update(value for _, value in parse_qsl(query) if value)
+        # Gemini adds this public wire-format option to every native stream URL.
+        secret_values.update(value for key, value in parse_qsl(query) if value and (key, value) != ("alt", "sse"))
         for segment in query.split("&"):
+            if segment == "alt=sse":
+                continue
             key, _, value = segment.partition("=")
             secret_values.add(value or key)
             secret_values.add(unquote_plus(value or key))
@@ -165,7 +189,7 @@ def _without_url_secrets(url: str) -> str:
 
 
 def _collect_secrets(value: Any) -> set[str]:
-    secrets = {os.environ.get("OPENAI_API_KEY", "").strip()}
+    secrets = {os.environ.get(name, "").strip() for name in _AMBIENT_KEY_NAMES}
     pending = [value]
     while pending:
         item = pending.pop()
@@ -186,7 +210,17 @@ def _collect_secrets(value: Any) -> set[str]:
             for match in _URL_TEXT.finditer(item):
                 secrets.update(_url_secrets(match[0]))
             secrets.update(match[1] for match in _AUTH_TEXT.finditer(item))
-            secrets.update(match[3].strip("\"'") for match in _SECRET_ASSIGNMENT.finditer(item))
+            for match in _SECRET_ASSIGNMENT.finditer(item):
+                literal = match[3]
+                secret = literal.strip("\"'")
+                secrets.add(secret)
+                if match[1].startswith(("?", "&")):
+                    secrets.add(unquote_plus(secret))
+                if literal.startswith('"'):
+                    try:
+                        secrets.add(json.loads(literal))
+                    except ValueError:
+                        pass
     secrets.discard("")
     return secrets
 
@@ -321,6 +355,40 @@ def _tool_error(message: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": message}], "isError": True}
 
 
+def _live_protocol_error(protocol: str, secrets: set[str]) -> dict[str, Any] | None:
+    if protocol not in _PROTOCOL_AUTH:
+        raise _InputError("protocol must be openai, anthropic, or gemini.")
+    if protocol == "openai":
+        return None
+
+    # The v0.2 checkout may still have the same version metadata as v0.1.1.
+    from inferdiff.canary import run_doctor
+
+    if "protocol" in inspect.signature(run_doctor).parameters:
+        return None
+    data = _Redactor(secrets).value({
+        "code": "unsupported_protocol",
+        "protocol": protocol,
+        "message": f"Live {protocol} checks require protocol support in inferdiff v0.2 or later.",
+    })
+    return _tool_error(json.dumps(data))
+
+
+def _doctor_headers(protocol: str, url: str, key: str | None) -> dict[str, str]:
+    header, environment = _PROTOCOL_AUTH[protocol]
+    if key:
+        return {header: f"Bearer {key}" if protocol == "openai" else key}
+    if any(os.environ.get(name) for name in environment):
+        # Let inferdiff move an explicitly supplied Gemini query key to a header.
+        if protocol == "gemini" and any(
+            name.lower() in ("key", "x-goog-api-key") for name, _ in parse_qsl(urlsplit(url).query)
+        ):
+            return {}
+        # An explicit empty header disables inferdiff's ambient key fallback.
+        return {header: ""}
+    return {}
+
+
 def _finding(finding: Any) -> dict[str, Any]:
     return {key: getattr(finding, key) for key in ("detector_id", "code", "severity", "message", "frame_seq")}
 
@@ -341,6 +409,10 @@ def _wire_identity(doc: Any) -> tuple[list[str], list[str]]:
         for part in (obj, obj.get("message"), obj.get("response")):
             if isinstance(part, dict):
                 model, fingerprint = part.get("model"), part.get("system_fingerprint")
+                if part is obj and doc.header.dialect == "gemini-sse":
+                    version = part.get("modelVersion")
+                    if isinstance(version, str) and version:
+                        model = version
                 if isinstance(model, str) and model:
                     models.add(model)
                 if isinstance(fingerprint, str) and fingerprint:
@@ -472,6 +544,14 @@ def _comparison_data(a_report: Any, b_report: Any, redactor: _Redactor) -> dict[
         for name in ("verdict", "contract_drift", "latency_regression"):
             if name in native:
                 data[name] = native[name]
+        if a["dialect"] == "gemini-sse":
+            # InferDiff's native comparison reads model but can miss Gemini's modelVersion.
+            if not any(item["field"] == "model" for item in data["divergences"]):
+                data["divergences"].extend(
+                    dict(item, field="model") for item in divergences if item["field"] == "models"
+                )
+            if data["model_swap"]:
+                data["verdict"] = "SUSPECTED_MODEL_MISMATCH"
     return data
 
 
@@ -549,6 +629,12 @@ def _write_report(path: Path, data: dict[str, Any]) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _validate_report_destination(path: Path, redactor: _Redactor) -> None:
+    destination = str(path)
+    if redactor.text(destination) != destination:
+        raise _InputError("report_path must not contain credentials.")
+
+
 def _audit_data(doc: Any, findings: list[Any]) -> dict[str, Any]:
     entries = [_finding(finding) for finding in findings]
     return {
@@ -589,15 +675,19 @@ class ToolRegistry:
     def list_tools(self) -> list[dict[str, Any]]:
         return _TOOLS
 
-    def _run_doctor(self, url: str, model: str | None, profile: str, key: str | None) -> Any:
+    def _run_doctor(
+        self, url: str, model: str | None, profile: str, key: str | None, *, protocol: str = "openai",
+    ) -> Any:
         from inferdiff.canary import run_doctor
 
-        # Explicit headers bypass upstream's CLI-oriented key/environment heuristics.
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
-        if not key and os.environ.get("OPENAI_API_KEY"):
-            headers["Authorization"] = ""
+        options: dict[str, Any] = {
+            "base_url": url, "model": model, "profile": profile,
+            "headers": _doctor_headers(protocol, url, key), "timeout": self.timeout,
+        }
+        if protocol != "openai":
+            options["protocol"] = protocol
         if self.allow_private_urls:
-            return run_doctor(base_url=url, model=model, profile=profile, headers=headers, timeout=self.timeout)
+            return run_doctor(**options)
 
         # http.client resolves each new connection separately. Enforce the policy
         # on the actual destination as well as on the initial hostname lookup.
@@ -607,33 +697,42 @@ class ToolRegistry:
             _AUDIT_HOOK_INSTALLED = True
         guard = _PUBLIC_CONNECTIONS_ONLY.set(True)
         try:
-            return run_doctor(base_url=url, model=model, profile=profile, headers=headers, timeout=self.timeout)
+            return run_doctor(**options)
         finally:
             _PUBLIC_CONNECTIONS_ONLY.reset(guard)
 
-    def _doctor(self, arguments: dict[str, str], secrets: set[str]) -> dict[str, Any]:
+    def _doctor(self, arguments: dict[str, str], secrets: set[str], protocol: str) -> dict[str, Any]:
         url = arguments["url"]
-        _validate_endpoint(url, self.allow_private_urls)
         report_path = Path(arguments["report_path"]) if "report_path" in arguments else None
-        if report_path is not None and report_path.suffix.lower() != ".html":
-            raise _InputError("report_path must end in .html.")
+        if report_path is not None:
+            if report_path.suffix.lower() != ".html":
+                raise _InputError("report_path must end in .html.")
+            _validate_report_destination(report_path, _Redactor(secrets))
+        _validate_endpoint(url, self.allow_private_urls)
         key = _resolve_key(arguments)
-        report = self._run_doctor(url, arguments.get("model"), arguments.get("profile", "quick"), key)
+        report = self._run_doctor(
+            url, arguments.get("model"), arguments.get("profile", "quick"), key, protocol=protocol,
+        )
         redactor = _report_redactor(secrets, report)
         data = redactor.value(_doctor_data(report))
         if report_path is not None:
+            _validate_report_destination(report_path, redactor)
             _write_report(report_path, data)
-            data["report_path"] = redactor.text(str(report_path))
+            data["report_path"] = str(report_path)
         return _text_result(data)
 
-    def _compare(self, arguments: dict[str, str], secrets: set[str]) -> dict[str, Any]:
+    def _compare(self, arguments: dict[str, str], secrets: set[str], protocol: str) -> dict[str, Any]:
         url_a, url_b = arguments["url_a"], arguments["url_b"]
         _validate_endpoint(url_a, self.allow_private_urls)
         _validate_endpoint(url_b, self.allow_private_urls)
         a_key, b_key = _resolve_key(arguments, "_a"), _resolve_key(arguments, "_b")
         profile = arguments.get("profile", "quick")
-        a_report = self._run_doctor(url_a, arguments.get("model_a", arguments.get("model")), profile, a_key)
-        b_report = self._run_doctor(url_b, arguments.get("model_b", arguments.get("model")), profile, b_key)
+        a_report = self._run_doctor(
+            url_a, arguments.get("model_a", arguments.get("model")), profile, a_key, protocol=protocol,
+        )
+        b_report = self._run_doctor(
+            url_b, arguments.get("model_b", arguments.get("model")), profile, b_key, protocol=protocol,
+        )
         redactor = _report_redactor(secrets, a_report, b_report)
         data = redactor.value(_comparison_data(a_report, b_report, redactor))
         return _text_result(data, _comparison_markdown(data))
@@ -724,11 +823,19 @@ class ToolRegistry:
             return _tool_error("Unknown tool.")
         try:
             arguments = _validated_object(_TOOL_SCHEMAS[name], arguments)
+            if name == "audit_sse_text":
+                dialect = arguments.get("dialect", "auto")
+                if dialect not in SSE_DIALECTS:
+                    raise _InputError("dialect must be auto, openai-chat, openai-responses, anthropic, or gemini.")
+                # The auditor constructs evidence from fixed field names and frame numbers.
+                return _text_result(audit_sse_text(arguments["text"], dialect))
             secrets = _collect_secrets(arguments)
-            if name == "doctor_endpoint":
-                return self._doctor(arguments, secrets)
-            if name == "compare_endpoints":
-                return self._compare(arguments, secrets)
+            if name in ("doctor_endpoint", "compare_endpoints"):
+                protocol = arguments.get("protocol", "openai")
+                if (error := _live_protocol_error(protocol, secrets)) is not None:
+                    return error
+                live_tool = self._doctor if name == "doctor_endpoint" else self._compare
+                return live_tool(arguments, secrets, protocol)
             if name == "rank_endpoints":
                 return self._rank(arguments, secrets)
             if name == "probe_catalog":
@@ -747,4 +854,6 @@ class ToolRegistry:
         except Exception:
             if name in ("doctor_endpoint", "compare_endpoints", "rank_endpoints"):
                 return _tool_error("inferdiff could not run the endpoint checks. Verify the endpoint, model, and authentication.")
+            if name == "audit_sse_text":
+                return _tool_error("Could not audit the pasted stream. Check the SSE or trace JSONL format.")
             return _tool_error("inferdiff could not read or process the trace. Verify its format and permissions.")

@@ -33,12 +33,15 @@ import os
 import runpy
 import sys
 
-def block_network(event, args):
+def block_external_access(event, args):
     if event in {'socket.connect', 'socket.getaddrinfo', 'socket.gethostbyname', 'socket.sendto'}:
         os.write(2, b'Offline MCP request attempted network access\\n')
         raise RuntimeError('Network access in an offline test')
+    if event == 'open' and args[0] != os.devnull and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+        os.write(2, b'Offline MCP request attempted a file write\\n')
+        raise RuntimeError('File write in an offline test')
 
-sys.addaudithook(block_network)
+sys.addaudithook(block_external_access)
 runpy.run_module('inferdiff_mcp.server', run_name='__main__', alter_sys=True)
 """
 
@@ -49,6 +52,10 @@ def _reject_constant(value):
 
 def _strict_loads(data):
     return json.loads(data, parse_constant=_reject_constant)
+
+
+def _sse(*events):
+    return "".join(f"data: {json.dumps(event) if isinstance(event, dict) else event}\r\n\r\n" for event in events)
 
 
 def _tool_delta(index, name, arguments):
@@ -184,6 +191,48 @@ def openai_endpoint(*, truncated=False, first_delta_delay=None, finish_delay=0):
             thread.join()
 
 
+@contextmanager
+def native_endpoint(protocol):
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            body = _strict_loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, dict(self.headers), body))
+            if protocol == "anthropic":
+                events = (
+                    {"type": "message_start", "message": {"model": "fixture-model", "usage": {"input_tokens": 3}}},
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 32}},
+                    {"type": "message_stop"},
+                )
+                payload = "".join(f"event: {event['type']}\r\n{_sse(event)}" for event in events)
+            else:
+                payload = _sse({
+                    "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "MAX_TOKENS"}],
+                    "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 32, "totalTokenCount": 34},
+                    "modelVersion": f"observed-model-{len(requests)}",
+                })
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(payload.encode("utf-8"))
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def record_unredacted_fixture(url, trace_path, *, timing_ms=None, cached_tokens=None, backend_probe=None):
     """Capture a stream, then add fields a third-party trace can retain."""
     record_stream(
@@ -225,11 +274,14 @@ class MCPClient:
         env.update({
             "MCP_TEST_API_KEY": ENV_KEY,
             "OPENAI_API_KEY": AMBIENT_KEY,
+            "ANTHROPIC_API_KEY": AMBIENT_KEY,
+            "GEMINI_API_KEY": AMBIENT_KEY,
+            "GOOGLE_API_KEY": AMBIENT_KEY,
             "NO_PROXY": "127.0.0.1,localhost",
         })
         launcher = ["-c", OFFLINE_SERVER] if offline else ["-m", "inferdiff_mcp.server"]
         self.process = subprocess.Popen(
-            [sys.executable, "-W", "error", *launcher, "--timeout", "5", *args],
+            [sys.executable, "-B", "-W", "error", *launcher, "--timeout", "5", *args],
             cwd=ROOT,
             env=env,
             stdin=subprocess.PIPE,
@@ -354,7 +406,7 @@ class MCPServerTests(unittest.TestCase):
                     tools = client.request("tools/list")["result"]["tools"]
                     self.assertEqual({tool["name"] for tool in tools}, {
                         "doctor_endpoint", "compare_endpoints", "audit_trace_file", "export_issue_report",
-                        "rank_endpoints", "replay_trace_bundle", "probe_catalog",
+                        "rank_endpoints", "replay_trace_bundle", "probe_catalog", "audit_sse_text",
                     })
                     for tool in tools:
                         schema = tool["inputSchema"]
@@ -470,6 +522,13 @@ class MCPServerTests(unittest.TestCase):
             self.assertIn(b"<html", html)
             self.assertRedacted(html, DIRECT_KEY, QUERY_SECRET[1:])
 
+            private_path = report_path.with_name(f"{DIRECT_KEY}.html")
+            requests_before = len(auth_b)
+            rejected = client.call("doctor_endpoint", url=url_b, api_key=DIRECT_KEY, report_path=str(private_path))
+            self.assertTrue(rejected["isError"])
+            self.assertFalse(private_path.exists())
+            self.assertEqual(len(auth_b), requests_before)
+
             compared = client.call(
                 "compare_endpoints", url_a=url_a, url_b=url_b,
                 model="comparison-model", api_key_env="MCP_TEST_API_KEY",
@@ -525,6 +584,165 @@ class MCPServerTests(unittest.TestCase):
             self.assertEqual(seen_auth, [])
         self.assertRedacted(bytes(client.stdout + client.stderr), DIRECT_KEY)
         self.assertCleanExit(client)
+
+    def test_audit_sse_text_responses_completed_with_truncated_tool_json(self):
+        stream = _sse(
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {"id": "fc_1", "type": "function_call", "arguments": ""}},
+            {"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_1",
+             "delta": '{"city":'},
+            {"type": "response.completed", "response": {"status": "completed"}},
+        )
+        with MCPClient(offline=True) as client:
+            client.initialize("2025-03-26")
+            result = self.tool_data(client.call("audit_sse_text", text=stream))
+        self.assertCleanExit(client)
+        self.assertEqual((result["grade"], result["protocol"], result["frame_count"]), ("F", "openai-responses", 3))
+        self.assertIn(("C1", "P0"), {(finding["id"], finding["severity"]) for finding in result["findings"]})
+        self.assertIn("C1", result["issue_markdown"])
+        self.assertLessEqual(len(result["issue_markdown"].splitlines()), 25)
+
+    def test_audit_sse_text_anthropic_end_turn_with_truncated_tool_json(self):
+        stream = _sse(
+            {"type": "message_start", "message": {"usage": {"input_tokens": 4, "output_tokens": 0}}},
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "input_json_delta", "partial_json": '{"city":'}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+            {"type": "message_stop"},
+        )
+        with MCPClient(offline=True) as client:
+            client.initialize("2025-03-26")
+            result = self.tool_data(client.call("audit_sse_text", text=stream))
+        self.assertCleanExit(client)
+        self.assertEqual((result["grade"], result["protocol"], result["frame_count"]), ("F", "anthropic", 6))
+        self.assertIn(("C9", "P0"), {(finding["id"], finding["severity"]) for finding in result["findings"]})
+
+    def test_audit_sse_text_gemini_utf8_replacement(self):
+        stream = _sse({
+            "candidates": [{"content": {"parts": [{"text": "city \ufffd"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 2, "totalTokenCount": 4},
+        })
+        with MCPClient(offline=True) as client:
+            client.initialize("2025-03-26")
+            result = self.tool_data(client.call("audit_sse_text", text=stream))
+        self.assertCleanExit(client)
+        self.assertEqual((result["grade"], result["protocol"], result["frame_count"]), ("F", "gemini", 1))
+        self.assertIn(("C10", "P0"), {(finding["id"], finding["severity"]) for finding in result["findings"]})
+        self.assertIn("U+FFFD", result["issue_markdown"])
+
+    def test_audit_sse_text_jsonl_tool_index_collision_and_missing_usage(self):
+        events = (
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [
+                _tool_delta(0, "first", "{}"), {**_tool_delta(0, "second", "{}"), "id": "call-second"},
+            ]}}]},
+            {"choices": [{"index": 0, "finish_reason": "tool_calls", "delta": {}}]},
+            "[DONE]",
+        )
+        records = [{"type": "header", "dialect": "openai-chat", "request": {
+            "body": {"stream_options": {"include_usage": True}},
+        }}]
+        records.extend({"type": "frame", "raw_wire": _sse(event), "seq": seq} for seq, event in enumerate(events))
+        records.append({"type": "summary", "total_frames": len(events)})
+        with MCPClient(offline=True) as client:
+            client.initialize("2025-03-26")
+            result = self.tool_data(client.call("audit_sse_text", text="\n".join(map(json.dumps, records))))
+        self.assertCleanExit(client)
+        self.assertEqual((result["protocol"], result["frame_count"]), ("openai-chat", 3))
+        self.assertTrue({"C4", "C5"} <= {finding["id"] for finding in result["findings"]})
+
+    def test_audit_sse_text_honest_cutoff_and_dialect_validation(self):
+        stream = _sse(
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [
+                _tool_delta(0, "lookup", '{"city":'),
+            ]}}]},
+            {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"Bei'}}]}}]},
+            {"choices": [{"index": 0, "finish_reason": "length", "delta": {}}]},
+            "[DONE]",
+        )
+        with MCPClient(offline=True) as client:
+            client.initialize("2025-03-26")
+            result = self.tool_data(client.call("audit_sse_text", text=stream, dialect="openai-chat"))
+            complete = _sse(
+                {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"}}]},
+                {"choices": [{"index": 0, "finish_reason": "stop", "delta": {}}]},
+                {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 1}},
+                "[DONE]",
+            )
+            usage_request = 'event: request\r\ndata: {"stream_options":{"include_usage":true}}\r\n\r\n'
+            completed = self.tool_data(client.call("audit_sse_text", text=usage_request + complete))
+            self.assertEqual((completed["grade"], completed["findings"]), ("A", []))
+            self.assertTrue(client.call("audit_sse_text", text=stream, dialect="unsupported")["isError"])
+        self.assertCleanExit(client)
+        self.assertEqual((result["grade"], result["protocol"], result["frame_count"]), ("A", "openai-chat", 4))
+        self.assertEqual(result["findings"], [])
+
+    def test_audit_sse_text_redacts_all_credential_forms(self):
+        secrets = (
+            "sk-" + "shortfixture", "redact-header-fixture", "redact-bearer-fixture", "redact-query-fixture",
+            "redact+relative-fixture",
+        )
+        stream = _sse(
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [_tool_delta(
+                0, secrets[0], '{"x-api-key":"' + secrets[1] + '","Authorization":"Bearer ' + secrets[2] +
+                '","url":"https://example.invalid/inference?key=' + secrets[3] + '","link":"?key=' + quote(secrets[4]),
+            )]}}]},
+            {"choices": [{"index": 0, "finish_reason": "stop", "delta": {}}]},
+            "[DONE]",
+        )
+        with MCPClient(offline=True) as client:
+            client.initialize("2025-03-26")
+            raw_result = client.call("audit_sse_text", text=stream)
+            result = self.tool_data(raw_result)
+            self.assertTrue(result["findings"])
+            self.assertRedacted(json.dumps(raw_result).encode("utf-8"), *secrets)
+            client.send({
+                "jsonrpc": "2.0", "id": secrets[4], "method": "tools/call",
+                "params": {"name": "audit_sse_text", "arguments": {"text": stream}},
+            })
+            self.assertIsNone(client.receive()["id"])
+        self.assertRedacted(bytes(client.stdout + client.stderr), *secrets)
+        self.assertCleanExit(client)
+
+    def test_live_native_protocols_dispatch_or_return_structured_error(self):
+        supports_protocol = find_spec("inferdiff.gemini") is not None
+        for protocol, dialect, probe, header, path in (
+            ("anthropic", "anthropic-messages", "C9", "x-api-key", "/v1/messages"),
+            ("gemini", "gemini-sse", "C10", "x-goog-api-key", "/v1beta/models/fixture-model:streamGenerateContent?alt=sse"),
+        ):
+            with self.subTest(protocol=protocol), native_endpoint(protocol) as (url, requests), MCPClient(
+                offline=not supports_protocol,
+            ) as client:
+                client.initialize("2025-03-26")
+                args = {"protocol": protocol, "model": "fixture-model"}
+                doctor = client.call("doctor_endpoint", url=url, api_key=DIRECT_KEY, **args)
+                compare = client.call("compare_endpoints", url_a=url, url_b=url, api_key_env_a="MCP_TEST_API_KEY", **args)
+                if supports_protocol:
+                    data = self.tool_data(doctor)
+                    self.assertEqual(data["dialect"], dialect)
+                    self.assertIn((probe, "PASS"), {(row["probe_id"], row["status"]) for row in data["checks"]})
+                    compared = self.tool_data(compare)
+                    self.assertFalse(compared["contract_breach"])
+                    if protocol == "gemini":
+                        self.assertEqual(compared["a"]["observed_models"], ["observed-model-2"])
+                        self.assertEqual(compared["b"]["observed_models"], ["observed-model-3"])
+                        self.assertTrue(compared["model_swap"])
+                        self.assertEqual(compared["verdict"], "SUSPECTED_MODEL_MISMATCH")
+                    self.assertEqual([request[0] for request in requests], [path] * 3)
+                    headers = [{key.lower(): value for key, value in request[1].items()} for request in requests]
+                    self.assertEqual([item.get(header) for item in headers], [DIRECT_KEY, ENV_KEY, ""])
+                    self.assertTrue(all("authorization" not in item for item in headers))
+                else:
+                    for result in (doctor, compare):
+                        self.assertTrue(result["isError"])
+                        error = _strict_loads(result["content"][0]["text"])
+                        self.assertEqual((error["code"], error["protocol"]), ("unsupported_protocol", protocol))
+                        self.assertIn("inferdiff", error["message"])
+                    self.assertEqual(requests, [])
+            self.assertRedacted(bytes(client.stdout + client.stderr), DIRECT_KEY, ENV_KEY, AMBIENT_KEY)
+            self.assertCleanExit(client)
 
     def test_rank_endpoints_prefers_honesty_then_ttft(self):
         with (

@@ -1,8 +1,8 @@
 # inferdiff-mcp
 
-Check the streaming contract of an OpenAI-compatible endpoint from an MCP client. `inferdiff-mcp` uses UTF-8 stdio and supports MCP `2024-11-05` and `2025-03-26`. It runs on Python 3.11+ with `inferdiff` as its only runtime dependency.
+Check live LLM streaming contracts or audit a pasted stream offline from an MCP client. `inferdiff-mcp` uses UTF-8 stdio and supports MCP `2024-11-05` and `2025-03-26`. It runs on Python 3.11+ with `inferdiff` as its only runtime dependency.
 
-在 MCP 客户端中检查 OpenAI 兼容接口的流式响应协议。服务通过 UTF-8 标准输入输出通信，支持 MCP `2024-11-05` 和 `2025-03-26`，需要 Python 3.11+，唯一的运行时依赖是 `inferdiff`。
+在 MCP 客户端中检查在线 LLM 接口的流式响应协议，或离线审计粘贴的流式记录。服务通过 UTF-8 标准输入输出通信，支持 MCP `2024-11-05` 和 `2025-03-26`，需要 Python 3.11+，唯一的运行时依赖是 `inferdiff`。
 
 ## Quickstart / 快速开始
 
@@ -90,15 +90,16 @@ Cursor and Windsurf can forward an existing environment variable using `"env": {
 | `compare_endpoints` | Structured JSON and a Markdown table comparing model and fingerprint changes, finish reasons, the TTFT ratio (B ÷ A), and breaches. Pass `url_a` and `url_b`. Supply `model` to request the same model from both. / 提供 JSON 和 Markdown 对照表，展示模型与指纹变化、结束原因、首 token 延迟比（B ÷ A）和协议问题。 |
 | `rank_endpoints` | Live leaderboard for 2–5 endpoints as JSON and Markdown. Sorts by Contract Honesty Grade, P0 breach count, median TTFT, and total check latency, in that order. / 在线检查 2 至 5 个接口，按协议等级、P0 问题数、首 token 延迟中位数和检查总耗时依次排名，输出 JSON 与 Markdown。 |
 | `audit_trace_file` | Offline P0/P1 findings and frame statistics for a local `.trace.jsonl` at `trace_path`. / 离线分析 `trace_path` 指向的本地追踪文件，返回 P0/P1 问题和帧统计。 |
+| `audit_sse_text` | Accepts raw SSE or `.trace.jsonl` contents as `text` and an optional `dialect`. Returns a grade, detected protocol, frame count, findings, and a redacted issue summary of at most 25 lines. Runs offline. / 离线审计粘贴到 `text` 的 SSE 或 `.trace.jsonl` 内容，返回评级、协议、帧数、问题及最多 25 行的脱敏说明。 |
 | `replay_trace_bundle` | Offline breach diff for a trace file or directory, with an optional baseline directory. / 离线分析追踪文件或目录，并可与基准目录比较协议问题。 |
 | `probe_catalog` | Descriptions, severities, and recommended profiles for canaries C1–C10 and detectors D1–D8. Takes an empty arguments object and runs offline. / 离线列出 C1–C10 检查项和 D1–D8 检测器的说明、严重级别与推荐配置，参数为 `{}`。 |
 | `export_issue_report` | Redacted GitHub Issue or support ticket repro block of at most 25 lines from `trace_path`. / 根据本地追踪文件生成最多 25 行的脱敏复现说明。 |
 
 Clients with MCP prompt support can also load `verify_streaming_contract`. 支持 MCP 提示词的客户端也可加载 `verify_streaming_contract`。
 
-The catalog includes protocol-specific canaries C9 and C10 for Anthropic Messages and Gemini in upstream inferdiff v0.2. The MCP live tools use OpenAI-compatible canary profiles. Use `replay_trace_bundle` for detectors that need paired traces or recorded backend counters.
+`doctor_endpoint` and `compare_endpoints` accept an optional `protocol`. It defaults to `openai`. Set it to `anthropic` or `gemini` with inferdiff v0.2 to run C9 or C10, respectively. A comparison uses the same protocol for both endpoints. Inferdiff 0.1.1 returns an `unsupported_protocol` error for these two options. Use `replay_trace_bundle` for detectors that need paired traces or recorded backend counters.
 
-目录也收录了 inferdiff v0.2 的 Anthropic Messages 和 Gemini 专用检查 C9、C10。MCP 在线工具使用 OpenAI 兼容检查配置。需要对比两份追踪记录或分析后端计数器时，用 `replay_trace_bundle`。
+`doctor_endpoint` 和 `compare_endpoints` 接受可选的 `protocol`，默认为 `openai`。使用 inferdiff v0.2 时，可设为 `anthropic` 运行 C9，或设为 `gemini` 运行 C10。比较的两个接口使用相同协议。inferdiff 0.1.1 对这两个选项返回 `unsupported_protocol` 错误。需要对比两份追踪记录或分析后端计数器时，用 `replay_trace_bundle`。
 
 For a comparison with separate credentials, use `api_key_env_a` and `api_key_env_b`. 两个对比接口使用不同密钥时，可分别设置 `api_key_env_a` 和 `api_key_env_b`。
 
@@ -122,11 +123,17 @@ Use the same `profile` for the whole run. Each endpoint supplies its own `label`
 }
 ```
 
+### Audit pasted streams / 审计粘贴的流式记录
+
+Paste the stream into `text` and leave `dialect` at `auto`, or specify `openai-chat`, `openai-responses`, `anthropic`, or `gemini`. Include the trace header when checking whether requested usage was omitted. `issue_markdown` gives you a paste-ready summary with structural evidence such as frame numbers.
+
+将流式记录粘贴到 `text`，可以用 `auto` 自动识别协议，也可以指定 `openai-chat`、`openai-responses`、`anthropic` 或 `gemini`。检查是否漏报请求的用量时，请包含追踪记录的头部。`issue_markdown` 提供可粘贴的问题说明和帧号等证据。
+
 ### Replay trace bundles / 重放追踪记录
 
-Pass a `.trace.jsonl` file or a directory of traces as `path` to `replay_trace_bundle`. Use `baseline_dir` to compare P0 and P1 findings by relative trace path, detector, breach code, and severity. The result contains `NEW_BREACHES`, `FIXED_BREACHES`, and `UNCHANGED` arrays. With no baseline, every reported breach counts as new. The tool uses native replay with inferdiff v0.2 and trace auditing with 0.1.1.
+Pass a `.trace.jsonl` file or a directory of traces as `path` to `replay_trace_bundle`. Use `baseline_dir` to compare P0 and P1 findings by relative trace path, detector, breach code, and severity. The result contains `NEW_BREACHES`, `FIXED_BREACHES`, and `UNCHANGED` arrays. With no baseline, every reported breach counts as new. Inferdiff v0.2 also runs the paired D8 detector.
 
-调用 `replay_trace_bundle` 时，`path` 可指向单个 `.trace.jsonl` 文件或追踪目录。传入 `baseline_dir` 后按相对路径、检测器、问题代码及严重级别比较 P0 和 P1 问题，结果分为新增、已修复及仍存在的问题。省略基准目录时，所有返回的问题均计为新增。工具在 inferdiff v0.2 使用原生重放，在 0.1.1 使用追踪审计。
+调用 `replay_trace_bundle` 时，`path` 可指向单个 `.trace.jsonl` 文件或追踪目录。传入 `baseline_dir` 后按相对路径、检测器、问题代码及严重级别比较 P0 和 P1 问题，结果分为新增、已修复及仍存在的问题。省略基准目录时，所有返回的问题均计为新增。inferdiff v0.2 还会对配对的记录运行 D8 检测器。
 
 ```json
 {"path": "traces/candidate", "baseline_dir": "traces/baseline"}

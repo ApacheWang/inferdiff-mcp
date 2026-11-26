@@ -19,11 +19,12 @@ METHODS = frozenset({
 PROMPT_NAME = "verify_streaming_contract"
 PROMPT_DESCRIPTION = "Guide an inferdiff streaming endpoint check, comparison, or trace review."
 PROMPT_TEXT = (
-    "Consult probe_catalog to choose a profile. Use doctor_endpoint to check an OpenAI-compatible streaming endpoint. "
+    "Consult probe_catalog to choose a profile. Use doctor_endpoint to check a streaming endpoint. "
     "Ask for its URL and model if needed. For authentication, ask for the name of "
     "an environment variable configured in the MCP server process. Use compare_endpoints "
     "when the user provides a baseline and a candidate, or rank_endpoints for a leaderboard. "
-    "For local recordings, use audit_trace_file for details or replay_trace_bundle to check for regressions. "
+    "Use audit_sse_text for pasted streams. For local recordings, use audit_trace_file for details "
+    "or replay_trace_bundle to check for regressions. "
     "Use export_issue_report if the user requests a shareable repro. "
     "Summarize the P0 findings and cite the relevant checks and timing measurements."
 )
