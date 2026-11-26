@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inferdiff-mcp"
+dynamic = ["version"]
+description = "MCP tools for verifying streaming LLM API contracts with inferdiff."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["inferdiff>=0.1.1"]
+keywords = ["mcp", "inferdiff", "llm", "streaming", "sse", "testing"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.scripts]
+inferdiff-mcp = "inferdiff_mcp.server:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "inferdiff_mcp.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
