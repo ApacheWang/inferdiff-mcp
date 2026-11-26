@@ -9,6 +9,7 @@ import os
 import sys
 from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 
 from . import __version__
 
@@ -36,6 +37,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="allow localhost and private network endpoints (default: enabled)",
     )
     parser.add_argument("--timeout", type=_timeout, default=30.0, metavar="SECONDS", help="upstream request timeout")
+    parser.add_argument("--trace-dir", type=Path, metavar="DIR", help="expose trace summaries from this directory as MCP resources")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
 
@@ -47,10 +49,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         logging.disable(sys.maxsize)
         with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
             from .protocol import serve_stdio
+            from .resources import TraceResources
             from .tools import ToolRegistry
 
             tools = ToolRegistry(timeout=args.timeout, allow_private_urls=args.allow_private_urls)
-            serve_stdio(reader, writer, tools)
+            serve_stdio(reader, writer, tools, TraceResources(args.trace_dir))
     except (BrokenPipeError, KeyboardInterrupt):
         return 0
     except Exception:

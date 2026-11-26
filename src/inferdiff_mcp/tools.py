@@ -19,8 +19,11 @@ import tempfile
 from typing import Any
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit, urlunsplit
 
+from .offline import PROBE_CATALOG, replay_trace_bundle
+
 
 _PROFILES = ("quick", "full", "relay")
+_GRADE_ORDER = {grade: index for index, grade in enumerate(("A+", "A", "B", "C", "F"))}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _URL_TEXT = re.compile(r"https?://[^\s<>\"'`\\|]+", re.IGNORECASE)
 _CREDENTIAL_FIELD = re.compile(
@@ -36,7 +39,7 @@ _SECRET_SHAPES = re.compile(
 )
 _SECRET_ASSIGNMENT = re.compile(
     r"(?i)(?<![\w-])((?:x-(?:openai-|goog-)?)?api[-_]?key|(?:proxy-)?authorization|"
-    r"(?:access|auth|refresh|session|id)[-_]?token|secret|password|passwd|cookie)"
+    r"(?:access|auth|refresh|session|id)?[-_]?token|secret|password|passwd|cookie)"
     r"([\"']?\s*[:=]\s*)(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"'`<>&;,}{\[\]]+)"
 )
 _REDACTED = "[redacted]"
@@ -66,6 +69,15 @@ def _schema(properties: dict[str, Any], required: list[str], *auth_suffixes: str
     return schema
 
 
+_RANK_TARGET = _schema({
+    "label": _string("Name to display in the leaderboard."),
+    "base_url": _URL,
+    "model": _string("Model ID to check on this endpoint."),
+    "api_key_env": _ENV_KEY,
+    "api_key": _RAW_KEY,
+}, ["label", "base_url", "model"], "")
+
+
 _TOOLS = [
     {
         "name": "doctor_endpoint",
@@ -93,6 +105,30 @@ _TOOLS = [
         "name": "export_issue_report",
         "description": "Export a redacted GitHub Issue or support ticket reproducer of at most 25 lines from an inferdiff trace.",
         "inputSchema": _schema({"trace_path": _TRACE}, ["trace_path"]),
+    },
+    {
+        "name": "rank_endpoints",
+        "description": "Run live checks on two to five endpoints. Rank by Contract Honesty Grade, P0 breaches, median TTFT, and total latency.",
+        "inputSchema": _schema({
+            "endpoints": {
+                "type": "array", "minItems": 2, "maxItems": 5, "items": _RANK_TARGET,
+                "description": "Endpoints to check with the same canary profile.",
+            },
+            "profile": _PROFILE,
+        }, ["endpoints"]),
+    },
+    {
+        "name": "replay_trace_bundle",
+        "description": "Replay recorded traces offline and diff P0/P1 breaches against an optional baseline directory.",
+        "inputSchema": _schema({
+            "path": _string("Path to a local .trace.jsonl recording or a directory of recordings."),
+            "baseline_dir": _string("Optional directory with baseline recordings at matching relative paths."),
+        }, ["path"]),
+    },
+    {
+        "name": "probe_catalog",
+        "description": "List all inferdiff canary probes and offline detectors, their severities, and recommended profiles. Runs without network access.",
+        "inputSchema": _schema({}, []),
     },
 ]
 _TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in _TOOLS}
@@ -193,8 +229,7 @@ def safe_request_id(request_id: Any, params: Any) -> Any:
     return request_id if redactor.text(request_id) == request_id else None
 
 
-def _validated_arguments(name: str, arguments: Any) -> dict[str, str]:
-    schema = _TOOL_SCHEMAS[name]
+def _validated_object(schema: dict[str, Any], arguments: Any) -> dict[str, Any]:
     if not isinstance(arguments, dict):
         raise _InputError("Tool arguments must be a JSON object.")
     if set(arguments) - schema["properties"].keys():
@@ -203,6 +238,12 @@ def _validated_arguments(name: str, arguments: Any) -> dict[str, str]:
         if key not in arguments:
             raise _InputError(f"Missing required argument: {key}.")
     for key, value in arguments.items():
+        if schema["properties"][key]["type"] == "array":
+            if not isinstance(value, list) or not 2 <= len(value) <= 5:
+                raise _InputError("endpoints must contain two to five objects.")
+            for endpoint in value:
+                _validated_object(_RANK_TARGET, endpoint)
+            continue
         if not isinstance(value, str) or not value.strip() or "\0" in value:
             raise _InputError(f"{key} must be a non-empty string.")
     if arguments.get("profile", "quick") not in _PROFILES:
@@ -327,7 +368,11 @@ def _stream_samples(probe: Any) -> list[dict[str, Any]]:
 
 def _median(values: Any) -> float | None:
     measured = [value for value in values if isinstance(value, (int, float)) and math.isfinite(value)]
-    return round(median(measured), 3) if measured else None
+    return median(measured) if measured else None
+
+
+def _rounded(value: float | None) -> float | None:
+    return round(value, 3) if value is not None else None
 
 
 def _doctor_data(report: Any) -> dict[str, Any]:
@@ -337,7 +382,7 @@ def _doctor_data(report: Any) -> dict[str, Any]:
         checks.append({
             "probe_id": probe.probe_id, "code": probe.code, "severity": probe.severity,
             "status": probe.status, "summary": probe.summary, "duration_ms": round(probe.duration_ms, 3),
-            "total_frames": probe.total_frames, "ttft_ms": _median(s["ttft_ms"] for s in samples),
+            "total_frames": probe.total_frames, "ttft_ms": _rounded(_median(s["ttft_ms"] for s in samples)),
             "findings": [_finding(finding) for finding in probe.findings], "samples": samples,
         })
     samples = [sample for check in checks for sample in check["samples"]]
@@ -348,7 +393,7 @@ def _doctor_data(report: Any) -> dict[str, Any]:
         "warning_count": report.warning_count, "error_count": report.error_count, "checks": checks,
         "p0_breaches": [check for check in checks if check["status"] == "FAIL"],
         "latency_ms": round(sum(probe.duration_ms for probe in report.results), 3),
-        "ttft_ms": _median(sample["ttft_ms"] for sample in samples),
+        "ttft_ms": _rounded(_median(sample["ttft_ms"] for sample in samples)),
         "observed_models": sorted({model for sample in samples for model in sample["models"]}),
         "system_fingerprints": sorted({item for sample in samples for item in sample["system_fingerprints"]}),
         "finish_reasons": sorted({sample["finish_reason"] for sample in samples if sample["finish_reason"]}),
@@ -456,6 +501,26 @@ def _comparison_markdown(data: dict[str, Any]) -> str:
     return "\n".join(table)
 
 
+def _rank_key(row: dict[str, Any]) -> tuple[int, int, float, float]:
+    return (
+        _GRADE_ORDER.get(row["grade"], len(_GRADE_ORDER)),
+        row["p0_count"],
+        row["ttft_ms"] if row["ttft_ms"] is not None else math.inf,
+        row["latency_ms"],
+    )
+
+
+def _leaderboard(rankings: list[dict[str, Any]]) -> str:
+    lines = [
+        "| Rank | Endpoint | Model | Contract Honesty Grade | P0 breaches | Median TTFT (ms) | Total latency (ms) |",
+        "| ---: | --- | --- | --- | ---: | ---: | ---: |",
+    ]
+    for row in rankings:
+        cells = (row[key] for key in ("rank", "label", "model", "grade", "p0_count", "ttft_ms", "latency_ms"))
+        lines.append("| " + " | ".join(_markdown_cell(cell) for cell in cells) + " |")
+    return "\n".join(lines)
+
+
 def _write_report(path: Path, data: dict[str, Any]) -> None:
     rows = []
     for check in data["checks"]:
@@ -499,6 +564,21 @@ def _audit_data(doc: Any, findings: list[Any]) -> dict[str, Any]:
     }
 
 
+def _collect_trace_secrets(doc: Any) -> set[str]:
+    return _collect_secrets((
+        doc.header.request, doc.header.response_meta, doc.summary.assembled,
+        [(frame.raw_wire, frame.norm, frame.parse_error) for frame in doc.frames],
+    ))
+
+
+def _report_redactor(secrets: set[str], *reports: Any) -> _Redactor:
+    for report in reports:
+        for probe in report.results:
+            for doc in probe.traces:
+                secrets.update(_collect_trace_secrets(doc))
+    return _Redactor(secrets)
+
+
 class ToolRegistry:
     """Expose the MCP tool catalogue and convert results into text content blocks."""
 
@@ -531,7 +611,7 @@ class ToolRegistry:
         finally:
             _PUBLIC_CONNECTIONS_ONLY.reset(guard)
 
-    def _doctor(self, arguments: dict[str, str], redactor: _Redactor) -> dict[str, Any]:
+    def _doctor(self, arguments: dict[str, str], secrets: set[str]) -> dict[str, Any]:
         url = arguments["url"]
         _validate_endpoint(url, self.allow_private_urls)
         report_path = Path(arguments["report_path"]) if "report_path" in arguments else None
@@ -539,13 +619,14 @@ class ToolRegistry:
             raise _InputError("report_path must end in .html.")
         key = _resolve_key(arguments)
         report = self._run_doctor(url, arguments.get("model"), arguments.get("profile", "quick"), key)
+        redactor = _report_redactor(secrets, report)
         data = redactor.value(_doctor_data(report))
         if report_path is not None:
             _write_report(report_path, data)
             data["report_path"] = redactor.text(str(report_path))
         return _text_result(data)
 
-    def _compare(self, arguments: dict[str, str], redactor: _Redactor) -> dict[str, Any]:
+    def _compare(self, arguments: dict[str, str], secrets: set[str]) -> dict[str, Any]:
         url_a, url_b = arguments["url_a"], arguments["url_b"]
         _validate_endpoint(url_a, self.allow_private_urls)
         _validate_endpoint(url_b, self.allow_private_urls)
@@ -553,8 +634,47 @@ class ToolRegistry:
         profile = arguments.get("profile", "quick")
         a_report = self._run_doctor(url_a, arguments.get("model_a", arguments.get("model")), profile, a_key)
         b_report = self._run_doctor(url_b, arguments.get("model_b", arguments.get("model")), profile, b_key)
+        redactor = _report_redactor(secrets, a_report, b_report)
         data = redactor.value(_comparison_data(a_report, b_report, redactor))
         return _text_result(data, _comparison_markdown(data))
+
+    def _rank(self, arguments: dict[str, Any], secrets: set[str]) -> dict[str, Any]:
+        targets = arguments["endpoints"]
+        profile = arguments.get("profile", "quick")
+        for target in targets:
+            _validate_endpoint(target["base_url"], self.allow_private_urls)
+        keys = [_resolve_key(target) for target in targets]
+
+        reports = []
+        rankings = []
+        for target, key in zip(targets, keys, strict=True):
+            report = self._run_doctor(target["base_url"], target["model"], profile, key)
+            reports.append(report)
+            rankings.append({
+                "label": target["label"],
+                "target_url": _without_url_secrets(report.target_url),
+                "model": report.model,
+                "grade": report.grade,
+                "p0_count": report.p0_count,
+                "p0_breaches": [
+                    {"probe_id": probe.probe_id, "code": probe.code} for probe in report.results
+                    if probe.status == "FAIL" and probe.severity == "P0"
+                ],
+                "ttft_ms": _median(
+                    doc.summary.timing.get("ttft_effective_ms") for probe in report.results for doc in probe.traces
+                ),
+                "latency_ms": sum(probe.duration_ms for probe in report.results),
+            })
+
+        rankings.sort(key=_rank_key)
+        for rank, row in enumerate(rankings, start=1):
+            row["rank"] = rank
+            row["ttft_ms"] = _rounded(row["ttft_ms"])
+            row["latency_ms"] = _rounded(row["latency_ms"])
+        redactor = _report_redactor(secrets, *reports)
+        data = redactor.value({"profile": profile, "rankings": rankings})
+        data["markdown"] = _leaderboard(data["rankings"])
+        return _text_result(data, data["markdown"])
 
     def _offline(self, name: str, arguments: dict[str, str], secrets: set[str]) -> dict[str, Any]:
         from inferdiff.detectors import audit_trace
@@ -567,7 +687,7 @@ class ToolRegistry:
             raise _InputError("trace_path must identify an existing local file.")
         doc = load_trace(path)
         findings = audit_trace(doc)
-        secrets.update(_collect_secrets((doc.header.request, doc.header.response_meta)))
+        secrets.update(_collect_trace_secrets(doc))
         redactor = _Redactor(secrets)
         if name == "audit_trace_file":
             return _text_result(redactor.value(_audit_data(doc, findings)))
@@ -603,18 +723,28 @@ class ToolRegistry:
         if not isinstance(name, str) or name not in _TOOL_SCHEMAS:
             return _tool_error("Unknown tool.")
         try:
-            arguments = _validated_arguments(name, arguments)
+            arguments = _validated_object(_TOOL_SCHEMAS[name], arguments)
             secrets = _collect_secrets(arguments)
             if name == "doctor_endpoint":
-                return self._doctor(arguments, _Redactor(secrets))
+                return self._doctor(arguments, secrets)
             if name == "compare_endpoints":
-                return self._compare(arguments, _Redactor(secrets))
+                return self._compare(arguments, secrets)
+            if name == "rank_endpoints":
+                return self._rank(arguments, secrets)
+            if name == "probe_catalog":
+                return _text_result({"probes": PROBE_CATALOG})
+            if name == "replay_trace_bundle":
+                baseline = Path(arguments["baseline_dir"]) if "baseline_dir" in arguments else None
+                data = replay_trace_bundle(
+                    Path(arguments["path"]), baseline, collect_secrets=_collect_secrets, secrets=secrets,
+                )
+                return _text_result(_Redactor(secrets).value(data))
             return self._offline(name, arguments, secrets)
         except _InputError as exc:
             return _tool_error(str(exc))
         except ImportError:
             return _tool_error("The installed inferdiff package is unavailable or incompatible. Install inferdiff >= 0.1.1.")
         except Exception:
-            if name in ("doctor_endpoint", "compare_endpoints"):
+            if name in ("doctor_endpoint", "compare_endpoints", "rank_endpoints"):
                 return _tool_error("inferdiff could not run the endpoint checks. Verify the endpoint, model, and authentication.")
             return _tool_error("inferdiff could not read or process the trace. Verify its format and permissions.")

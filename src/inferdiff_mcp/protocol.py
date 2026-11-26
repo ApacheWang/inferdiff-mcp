@@ -7,19 +7,24 @@ import math
 from typing import Any, BinaryIO
 
 from . import __version__
+from .resources import InvalidTraceURI, TraceResources
 from .tools import ToolRegistry, safe_request_id
 
 
 SUPPORTED_VERSIONS = ("2024-11-05", "2025-03-26")
-METHODS = frozenset({"initialize", "ping", "tools/list", "tools/call", "prompts/list", "prompts/get"})
+METHODS = frozenset({
+    "initialize", "ping", "tools/list", "tools/call", "prompts/list", "prompts/get",
+    "resources/list", "resources/read",
+})
 PROMPT_NAME = "verify_streaming_contract"
 PROMPT_DESCRIPTION = "Guide an inferdiff streaming endpoint check, comparison, or trace review."
 PROMPT_TEXT = (
-    "Use doctor_endpoint to check an OpenAI-compatible streaming endpoint. "
+    "Consult probe_catalog to choose a profile. Use doctor_endpoint to check an OpenAI-compatible streaming endpoint. "
     "Ask for its URL and model if needed. For authentication, ask for the name of "
     "an environment variable configured in the MCP server process. Use compare_endpoints "
-    "when the user provides a baseline and a candidate. For a local trace, use "
-    "audit_trace_file and, if the user requests a shareable repro, export_issue_report. "
+    "when the user provides a baseline and a candidate, or rank_endpoints for a leaderboard. "
+    "For local recordings, use audit_trace_file for details or replay_trace_bundle to check for regressions. "
+    "Use export_issue_report if the user requests a shareable repro. "
     "Summarize the P0 findings and cite the relevant checks and timing measurements."
 )
 
@@ -52,8 +57,9 @@ def _encode(message: Any) -> bytes:
 class Session:
     """Dispatch client messages for a single MCP stdio connection."""
 
-    def __init__(self, tools: ToolRegistry) -> None:
+    def __init__(self, tools: ToolRegistry, resources: TraceResources | None = None) -> None:
         self.tools = tools
+        self.resources = resources if resources is not None else TraceResources(None)
         self.version: str | None = None
         self.initialized = False
 
@@ -123,6 +129,10 @@ class Session:
             if data is None:
                 return _error(request_id, -32602, "Invalid params")
             return _result(request_id, data)
+        except InvalidTraceURI:
+            return _error(request_id, -32602, "Invalid resource URI")
+        except (FileNotFoundError, NotADirectoryError):
+            return _error(request_id, -32002, "Resource not found")
         except Exception:
             # Dependency errors may contain endpoint URLs, credentials, or response bodies.
             return _error(request_id, -32603, "Internal error")
@@ -141,11 +151,18 @@ class Session:
         self.version = version if version in SUPPORTED_VERSIONS else SUPPORTED_VERSIONS[-1]
         return _result(request_id, {
             "protocolVersion": self.version,
-            "capabilities": {"tools": {}, "prompts": {}},
+            "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
             "serverInfo": {"name": "inferdiff-mcp", "version": __version__},
         })
 
     def _dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        if method == "resources/list":
+            return None if "cursor" in params else {"resources": self.resources.list()}
+        if method == "resources/read":
+            uri = params.get("uri")
+            if isinstance(uri, str):
+                return {"contents": [self.resources.read(uri)]}
+            return None
         if method == "tools/list":
             return None if "cursor" in params else {"tools": self.tools.list_tools()}
         if method == "tools/call":
@@ -166,9 +183,11 @@ class Session:
         return None
 
 
-def serve_stdio(reader: BinaryIO, writer: BinaryIO, tools: ToolRegistry) -> None:
+def serve_stdio(
+    reader: BinaryIO, writer: BinaryIO, tools: ToolRegistry, resources: TraceResources | None = None,
+) -> None:
     """Read a UTF-8 JSON message per line and flush each response promptly."""
-    session = Session(tools)
+    session = Session(tools, resources)
     for frame in reader:
         try:
             response = session.handle_frame(frame)

@@ -13,8 +13,9 @@ import threading
 import time
 import unittest
 from contextlib import contextmanager
+from importlib.util import find_spec
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from inferdiff.recorder import record_stream
 
@@ -27,6 +28,19 @@ TRACE_KEY = "fixture-trace-92106"
 TRACE_QUERY_SECRET = "|fixture-trace-query-66249"
 TRACE_STATUS_SECRET = "fixture-private-status-token-20478"
 ROOT = Path(__file__).resolve().parents[1]
+OFFLINE_SERVER = """
+import os
+import runpy
+import sys
+
+def block_network(event, args):
+    if event in {'socket.connect', 'socket.getaddrinfo', 'socket.gethostbyname', 'socket.sendto'}:
+        os.write(2, b'Offline MCP request attempted network access\\n')
+        raise RuntimeError('Network access in an offline test')
+
+sys.addaudithook(block_network)
+runpy.run_module('inferdiff_mcp.server', run_name='__main__', alter_sys=True)
+"""
 
 
 def _reject_constant(value):
@@ -93,10 +107,12 @@ def _completion(request, *, truncated, echoed_values):
 
 
 @contextmanager
-def openai_endpoint(*, truncated=False):
+def openai_endpoint(*, truncated=False, first_delta_delay=None, finish_delay=0):
     model = "model-b" if truncated else "model-a"
     fingerprint = "fp-b" if truncated else "fp-a"
     seen_auth = []
+    if first_delta_delay is None:
+        first_delta_delay = 0.060 if truncated else 0.030
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -132,10 +148,14 @@ def openai_endpoint(*, truncated=False):
             self.end_headers()
             self.send_event([{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}])
             # inferdiff times the first effective delta from the opening frame.
-            # Both delays exceed the clock resolution on Windows Python 3.12.
-            time.sleep(0.060 if truncated else 0.030)
-            for delta in deltas:
+            # Delay beyond the clock resolution on Windows Python 3.12.
+            time.sleep(first_delta_delay)
+            for index, delta in enumerate(deltas):
                 self.send_event([{"index": 0, "delta": delta, "finish_reason": None}])
+                if index == 0 and len(deltas) == 25:  # C7 asks for visibly incremental delivery.
+                    time.sleep(0.025)
+            if finish_delay:
+                time.sleep(finish_delay)
             self.send_event([{"index": 0, "delta": {}, "finish_reason": finish}])
             self.send_event([], usage=usage)
             self.wfile.write(b"data: [DONE]\r\n\r\n")
@@ -164,7 +184,7 @@ def openai_endpoint(*, truncated=False):
             thread.join()
 
 
-def record_unredacted_fixture(url, trace_path):
+def record_unredacted_fixture(url, trace_path, *, timing_ms=None, cached_tokens=None, backend_probe=None):
     """Capture a stream, then add fields a third-party trace can retain."""
     record_stream(
         url=url + "/chat/completions",
@@ -186,6 +206,12 @@ def record_unredacted_fixture(url, trace_path):
     assembled = records[-1]["assembled"]
     assembled["tool_calls"][0]["name"] += f"/{TRACE_KEY}/{TRACE_QUERY_SECRET}"
     assembled["terminal_status"] = TRACE_STATUS_SECRET
+    if timing_ms is not None:
+        records[-1]["timing"].update(ttft_effective_ms=timing_ms, total_ms=timing_ms)
+    if cached_tokens is not None:
+        assembled["reported_usage"]["cached_tokens"] = cached_tokens
+    if backend_probe is not None:
+        records[-1]["backend_probe"] = backend_probe
     trace_path.write_text(
         "".join(json.dumps(record, allow_nan=False) + "\n" for record in records),
         encoding="utf-8",
@@ -194,15 +220,16 @@ def record_unredacted_fixture(url, trace_path):
 
 
 class MCPClient:
-    def __init__(self, *args):
+    def __init__(self, *args, offline=False):
         env = os.environ.copy()
         env.update({
             "MCP_TEST_API_KEY": ENV_KEY,
             "OPENAI_API_KEY": AMBIENT_KEY,
             "NO_PROXY": "127.0.0.1,localhost",
         })
+        launcher = ["-c", OFFLINE_SERVER] if offline else ["-m", "inferdiff_mcp.server"]
         self.process = subprocess.Popen(
-            [sys.executable, "-W", "error", "-m", "inferdiff_mcp.server", "--timeout", "5", *args],
+            [sys.executable, "-W", "error", *launcher, "--timeout", "5", *args],
             cwd=ROOT,
             env=env,
             stdin=subprocess.PIPE,
@@ -321,15 +348,18 @@ class MCPServerTests(unittest.TestCase):
                     self.assertEqual(initialized["serverInfo"]["name"], "inferdiff-mcp")
                     self.assertIn("tools", initialized["capabilities"])
                     self.assertIn("prompts", initialized["capabilities"])
+                    self.assertEqual(initialized["capabilities"]["resources"], {})
                     self.assertEqual(client.request("ping")["result"], {})
+                    self.assertEqual(client.request("resources/list")["result"], {"resources": []})
                     tools = client.request("tools/list")["result"]["tools"]
                     self.assertEqual({tool["name"] for tool in tools}, {
                         "doctor_endpoint", "compare_endpoints", "audit_trace_file", "export_issue_report",
+                        "rank_endpoints", "replay_trace_bundle", "probe_catalog",
                     })
                     for tool in tools:
                         schema = tool["inputSchema"]
                         self.assertEqual(schema["type"], "object")
-                        self.assertTrue(schema["properties"])
+                        self.assertIsInstance(schema["properties"], dict)
                         self.assertTrue(tool["description"])
                     prompts = client.request("prompts/list")["result"]["prompts"]
                     self.assertIn("verify_streaming_contract", {prompt["name"] for prompt in prompts})
@@ -411,7 +441,6 @@ class MCPServerTests(unittest.TestCase):
 
             client.initialize("2025-03-26")
             self.assertEqual(client.request("ping")["result"], {})
-            self.assertEqual(len(client.request("tools/list")["result"]["tools"]), 4)
 
             good = self.tool_data(client.call(
                 "doctor_endpoint", url=url_a, profile="quick", api_key_env="MCP_TEST_API_KEY",
@@ -488,8 +517,210 @@ class MCPServerTests(unittest.TestCase):
             client.initialize("2025-03-26")
             result = client.call("doctor_endpoint", url=url, model="test", api_key=DIRECT_KEY)
             self.assertTrue(result["isError"])
+            result = client.call("rank_endpoints", endpoints=[
+                {"label": "first", "base_url": url, "model": "test", "api_key": DIRECT_KEY},
+                {"label": "second", "base_url": url, "model": "test"},
+            ])
+            self.assertTrue(result["isError"])
             self.assertEqual(seen_auth, [])
         self.assertRedacted(bytes(client.stdout + client.stderr), DIRECT_KEY)
+        self.assertCleanExit(client)
+
+    def test_rank_endpoints_prefers_honesty_then_ttft(self):
+        with (
+            openai_endpoint(truncated=True, first_delta_delay=0.030) as (liar_url, liar_auth),
+            openai_endpoint(first_delta_delay=0.100, finish_delay=0.170) as (fast_url, fast_auth),
+            openai_endpoint(first_delta_delay=0.200) as (slow_url, slow_auth),
+            MCPClient("--allow-private-urls") as client,
+        ):
+            client.initialize("2025-03-26")
+            result = client.call("rank_endpoints", endpoints=[
+                {
+                    "label": f"fast-lying {DIRECT_KEY}",
+                    "base_url": f"{liar_url}?api-version={quote(QUERY_SECRET)}",
+                    "model": "model-b",
+                    "api_key": DIRECT_KEY,
+                },
+                {"label": "slow-honest", "base_url": slow_url, "model": "model-a"},
+                {
+                    "label": "fast-honest",
+                    "base_url": fast_url,
+                    "model": "model-a",
+                    "api_key_env": "MCP_TEST_API_KEY",
+                },
+            ])
+            data = self.tool_data(result)
+            fast, slow, liar = data["rankings"]
+            self.assertEqual([fast["rank"], slow["rank"], liar["rank"]], [1, 2, 3])
+            self.assertEqual([fast["label"], slow["label"]], ["fast-honest", "slow-honest"])
+            self.assertTrue(liar["label"].startswith("fast-lying"))
+            self.assertEqual(fast["grade"], slow["grade"])
+            self.assertEqual([fast["p0_count"], slow["p0_count"]], [0, 0])
+            self.assertEqual(liar["grade"], "F")
+            self.assertGreater(liar["p0_count"], 0)
+            self.assertLess(0, liar["ttft_ms"])
+            self.assertLess(liar["ttft_ms"], fast["ttft_ms"])
+            self.assertLess(fast["ttft_ms"], slow["ttft_ms"])
+            self.assertLess(liar["latency_ms"], fast["latency_ms"])
+            self.assertGreater(fast["latency_ms"], slow["latency_ms"])
+
+            markdown = result["content"][1]["text"]
+            self.assertEqual(data["markdown"], markdown)
+            self.assertIn("TTFT", markdown)
+            self.assertIn("P0", markdown)
+            self.assertLess(markdown.index("fast-honest"), markdown.index("slow-honest"))
+            self.assertLess(markdown.index("slow-honest"), markdown.index("fast-lying"))
+            self.assertTrue(liar_auth and all(header == f"Bearer {DIRECT_KEY}" for header in liar_auth))
+            self.assertTrue(fast_auth and all(header == f"Bearer {ENV_KEY}" for header in fast_auth))
+            self.assertTrue(slow_auth and all(not header for header in slow_auth))
+        self.assertRedacted(bytes(client.stdout + client.stderr), DIRECT_KEY, ENV_KEY, AMBIENT_KEY, QUERY_SECRET[1:])
+        self.assertCleanExit(client)
+
+    def test_rank_endpoints_validates_the_entire_list_before_probing(self):
+        endpoint = {"label": "valid", "base_url": "http://127.0.0.1:1/v1", "model": "test"}
+        with MCPClient(offline=True) as client:
+            client.initialize("2025-03-26")
+            for endpoints in (
+                [endpoint], [endpoint] * 6, [endpoint, {"base_url": endpoint["base_url"]}],
+                [endpoint, {**endpoint, "api_key": DIRECT_KEY, "api_key_env": "MCP_TEST_API_KEY"}],
+                [endpoint, {**endpoint, "base_url": f"http://user:{DIRECT_KEY}@127.0.0.1/v1"}],
+            ):
+                self.assertTrue(client.call("rank_endpoints", endpoints=endpoints)["isError"])
+        self.assertRedacted(bytes(client.stdout + client.stderr), DIRECT_KEY, ENV_KEY, AMBIENT_KEY)
+        self.assertCleanExit(client)
+
+    def test_replay_trace_bundle_diffs_directories_offline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline, candidate = root / "baseline", root / "candidate"
+            for bundle in (baseline, candidate):
+                (bundle / "nested").mkdir(parents=True)
+            new_trace = "nested/new.trace.jsonl"
+            fixed_trace = "fixed.trace.jsonl"
+            unchanged_trace = "unchanged.trace.jsonl"
+            backend_probe = {
+                "lmcache_mp": {"delta_l2_load_completed": 1},
+                "proc_io": {"prefill_window": {"delta_write_bytes_net": 64 * 1024**2}},
+            }
+            with openai_endpoint() as (url, _):
+                record_unredacted_fixture(
+                    url, baseline / new_trace, timing_ms=100, cached_tokens=0, backend_probe=backend_probe,
+                )
+            with openai_endpoint(truncated=True) as (url, _):
+                record_unredacted_fixture(url, candidate / new_trace, timing_ms=10, cached_tokens=12)
+            honest = (baseline / new_trace).read_bytes()
+            breach = (candidate / new_trace).read_bytes()
+            (baseline / fixed_trace).write_bytes(breach)
+            (candidate / fixed_trace).write_bytes(honest)
+            for bundle in (baseline, candidate):
+                (bundle / unchanged_trace).write_bytes(breach)
+
+            with MCPClient(offline=True) as client:
+                client.initialize("2025-03-26")
+                arguments = {"path": str(candidate), "baseline_dir": str(baseline)}
+                diff = self.tool_data(client.call("replay_trace_bundle", **arguments))
+                self.assertEqual(diff, self.tool_data(client.call("replay_trace_bundle", **arguments)))
+                for section, trace in (
+                    ("NEW_BREACHES", new_trace), ("FIXED_BREACHES", fixed_trace), ("UNCHANGED", unchanged_trace),
+                ):
+                    matches = [item for item in diff[section] if item["detector_id"] == "D1"]
+                    self.assertEqual([(item["trace"], item["severity"]) for item in matches], [(trace, "P0")])
+                new_findings = {(item["trace"], item["detector_id"]) for item in diff["NEW_BREACHES"]}
+                self.assertIn((new_trace, "D5"), new_findings)
+                # The v0.2 replay API also checks TTFT drift against backend I/O counters.
+                self.assertEqual((fixed_trace, "D8") in new_findings, find_spec("inferdiff.replay") is not None)
+
+                single = self.tool_data(client.call("replay_trace_bundle", path=str(candidate / new_trace)))
+                self.assertIn("D1", {item["detector_id"] for item in single["NEW_BREACHES"]})
+                self.assertEqual(single["FIXED_BREACHES"], [])
+                self.assertEqual(single["UNCHANGED"], [])
+                malformed = root / f"{DIRECT_KEY}.trace.jsonl"
+                malformed.write_text(f"{{broken: {TRACE_KEY}", encoding="utf-8")
+                self.assertTrue(client.call("replay_trace_bundle", path=str(malformed))["isError"])
+                self.assertTrue(client.call(
+                    "replay_trace_bundle", path=str(candidate), baseline_dir=str(malformed),
+                )["isError"])
+        self.assertRedacted(
+            bytes(client.stdout + client.stderr), DIRECT_KEY, TRACE_KEY, TRACE_QUERY_SECRET[1:], TRACE_STATUS_SECRET,
+        )
+        self.assertCleanExit(client)
+
+    def test_probe_catalog_is_complete_and_offline(self):
+        with MCPClient(offline=True) as client:
+            client.initialize("2024-11-05")
+            catalog = self.tool_data(client.call("probe_catalog"))["probes"]
+            ids = {f"C{index}" for index in range(1, 11)} | {f"D{index}" for index in range(1, 9)}
+            self.assertEqual({probe["id"] for probe in catalog}, ids)
+            self.assertEqual(len(catalog), len(ids))
+            for probe in catalog:
+                with self.subTest(probe=probe["id"]):
+                    self.assertTrue(probe["description"].strip())
+                    self.assertIn(probe["severity"], ("P0", "P1", "P2"))
+                    if probe["id"] in ("D5", "D6", "D7", "D8"):
+                        self.assertEqual(probe["recommended_profile"], "replay")
+                    else:
+                        self.assertIn(probe["recommended_profile"], ("quick", "full", "relay"))
+            self.assertTrue(client.call("probe_catalog", api_key=DIRECT_KEY)["isError"])
+        self.assertRedacted(bytes(client.stdout + client.stderr), DIRECT_KEY)
+        self.assertCleanExit(client)
+
+    def test_trace_resources_are_compact_redacted_and_confined(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            traces = root / "traces"
+            (traces / "nested").mkdir(parents=True)
+            (traces / "dir.trace.jsonl").mkdir()
+            (traces / "other.jsonl").write_text("{}", encoding="utf-8")
+            relpath = "nested/样本 #1.trace.jsonl"
+            uri = "inferdiff://traces/" + quote(relpath)
+            outside = root / "secret.trace.jsonl"
+            with openai_endpoint(truncated=True) as (url, _):
+                record_unredacted_fixture(url, traces / relpath)
+            trace = (traces / relpath).read_bytes()
+            outside.write_bytes(trace)
+            (traces / "z.trace.jsonl").write_text(f"{{broken: {DIRECT_KEY}", encoding="utf-8")
+            credential_name = f"{AMBIENT_KEY}.trace.jsonl"
+            (traces / credential_name).write_bytes(trace)
+            blocked_paths = [
+                "../secret.trace.jsonl", "%2E%2E/secret.trace.jsonl", "%2E%2E%5Csecret.trace.jsonl", credential_name,
+            ]
+            for name, target in (("link.trace.jsonl", outside), ("linked", root)):
+                try:
+                    (traces / name).symlink_to(target, target_is_directory=target.is_dir())
+                except (NotImplementedError, OSError):
+                    continue  # Windows may require permission to create symlinks.
+                blocked_paths.append(name if target.is_file() else f"{name}/secret.trace.jsonl")
+
+            with MCPClient("--trace-dir", str(traces), offline=True) as client:
+                client.initialize("2025-03-26")
+                resources = client.request("resources/list")["result"]["resources"]
+                self.assertEqual([item["uri"] for item in resources], [uri, "inferdiff://traces/z.trace.jsonl"])
+                self.assertEqual(resources[0]["mimeType"], "application/json")
+                (resource,) = client.request("resources/read", {"uri": uri})["result"]["contents"]
+                self.assertEqual(resource["uri"], uri)
+                self.assertEqual(resource["mimeType"], "application/json")
+                summary = _strict_loads(resource["text"])
+                self.assertEqual(summary["frame_statistics"]["total_frames"], 5)
+                self.assertEqual(summary["frame_statistics"]["done_frames"], 1)
+                self.assertIn("D1", {finding["detector_id"] for finding in summary["findings"]})
+                for field in ("raw_wire", "request", "assembled", "headers_redacted", "tool_calls"):
+                    self.assertNotIn(f'"{field}"', resource["text"])
+                for path in blocked_paths:
+                    with self.subTest(path=path):
+                        response = client.request("resources/read", {"uri": f"inferdiff://traces/{path}"})
+                        self.assertIn("error", response)
+                for path in ("../secret", f"../{DIRECT_KEY}.trace.jsonl", f"{quote(relpath)}?token={DIRECT_KEY}"):
+                    response = client.request("resources/read", {"uri": f"inferdiff://traces/{path}"})
+                    self.assertEqual(response["error"]["code"], -32602)
+                missing = client.request("resources/read", {"uri": "inferdiff://traces/missing.trace.jsonl"})
+                self.assertEqual(missing["error"]["code"], -32002)
+                malformed = client.request("resources/read", {"uri": "inferdiff://traces/z.trace.jsonl"})
+                self.assertIn("error", malformed)
+                self.assertEqual(client.request("ping")["result"], {})
+        self.assertRedacted(
+            bytes(client.stdout + client.stderr), AMBIENT_KEY, DIRECT_KEY, TRACE_KEY, TRACE_QUERY_SECRET[1:],
+            TRACE_STATUS_SECRET,
+        )
         self.assertCleanExit(client)
 
 

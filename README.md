@@ -13,6 +13,8 @@ python -m pip install .
 inferdiff-mcp --version
 ```
 
+To install a published release, run `python -m pip install inferdiff-mcp`. 安装已发布版本可运行 `python -m pip install inferdiff-mcp`。
+
 The server works with `inferdiff` 0.1.1. To use a local `inferdiff-v02` checkout, set `PYTHONPATH` in the MCP server's environment to its `src` directory. Optional features are detected at runtime.
 
 服务兼容 `inferdiff` 0.1.1。使用本地 `inferdiff-v02` 时，把其 `src` 目录加到 MCP 服务进程的 `PYTHONPATH`。服务启动后会根据可用功能运行。
@@ -86,16 +88,55 @@ Cursor and Windsurf can forward an existing environment variable using `"env": {
 | --- | --- |
 | `doctor_endpoint` | Wire Health Grade, checks, P0 breaches, and timing. Supports `quick`, `full`, and `relay`. Set `report_path` to an `.html` file to save the report. / 协议健康等级、检查明细、P0 问题和耗时。可用 `report_path` 将报告保存为 `.html` 文件。 |
 | `compare_endpoints` | Structured JSON and a Markdown table comparing model and fingerprint changes, finish reasons, the TTFT ratio (B ÷ A), and breaches. Pass `url_a` and `url_b`. Supply `model` to request the same model from both. / 提供 JSON 和 Markdown 对照表，展示模型与指纹变化、结束原因、首 token 延迟比（B ÷ A）和协议问题。 |
+| `rank_endpoints` | Live leaderboard for 2–5 endpoints as JSON and Markdown. Sorts by Contract Honesty Grade, P0 breach count, median TTFT, and total check latency, in that order. / 在线检查 2 至 5 个接口，按协议等级、P0 问题数、首 token 延迟中位数和检查总耗时依次排名，输出 JSON 与 Markdown。 |
 | `audit_trace_file` | Offline P0/P1 findings and frame statistics for a local `.trace.jsonl` at `trace_path`. / 离线分析 `trace_path` 指向的本地追踪文件，返回 P0/P1 问题和帧统计。 |
+| `replay_trace_bundle` | Offline breach diff for a trace file or directory, with an optional baseline directory. / 离线分析追踪文件或目录，并可与基准目录比较协议问题。 |
+| `probe_catalog` | Descriptions, severities, and recommended profiles for canaries C1–C10 and detectors D1–D8. Takes an empty arguments object and runs offline. / 离线列出 C1–C10 检查项和 D1–D8 检测器的说明、严重级别与推荐配置，参数为 `{}`。 |
 | `export_issue_report` | Redacted GitHub Issue or support ticket repro block of at most 25 lines from `trace_path`. / 根据本地追踪文件生成最多 25 行的脱敏复现说明。 |
 
 Clients with MCP prompt support can also load `verify_streaming_contract`. 支持 MCP 提示词的客户端也可加载 `verify_streaming_contract`。
+
+The catalog includes protocol-specific canaries C9 and C10 for Anthropic Messages and Gemini in upstream inferdiff v0.2. The MCP live tools use OpenAI-compatible canary profiles. Use `replay_trace_bundle` for detectors that need paired traces or recorded backend counters.
+
+目录也收录了 inferdiff v0.2 的 Anthropic Messages 和 Gemini 专用检查 C9、C10。MCP 在线工具使用 OpenAI 兼容检查配置。需要对比两份追踪记录或分析后端计数器时，用 `replay_trace_bundle`。
 
 For a comparison with separate credentials, use `api_key_env_a` and `api_key_env_b`. 两个对比接口使用不同密钥时，可分别设置 `api_key_env_a` 和 `api_key_env_b`。
 
 Private and loopback endpoints are enabled by default for local development. Add `"--no-allow-private-urls"` to `args` to restrict checks to public endpoints. `"--timeout", "30"` sets the per-request network timeout in seconds (default 30).
 
 默认允许访问私网和回环地址，便于本地调试。在 `args` 中加入 `"--no-allow-private-urls"` 可限制为公网接口。`"--timeout", "30"` 设置每次请求的网络超时，默认 30 秒。
+
+### Rank endpoints / 接口排名
+
+Use the same `profile` for the whole run. Each endpoint supplies its own `label`, `base_url`, and `model`. For credentials, supply `api_key_env` or `api_key` per endpoint. The result includes the ordered `rankings` array and a Markdown leaderboard.
+
+同一次排名使用同一个 `profile`。各接口分别设置 `label`、`base_url` 和 `model`，鉴权参数可选 `api_key_env` 或 `api_key`。输出包含排序后的 `rankings` 数组及 Markdown 榜单。
+
+```json
+{
+  "profile": "quick",
+  "endpoints": [
+    {"label": "Baseline", "base_url": "http://127.0.0.1:8000/v1", "model": "my-model"},
+    {"label": "Candidate", "base_url": "http://127.0.0.1:8001/v1", "model": "my-model", "api_key_env": "CANDIDATE_KEY"}
+  ]
+}
+```
+
+### Replay trace bundles / 重放追踪记录
+
+Pass a `.trace.jsonl` file or a directory of traces as `path` to `replay_trace_bundle`. Use `baseline_dir` to compare P0 and P1 findings by relative trace path, detector, breach code, and severity. The result contains `NEW_BREACHES`, `FIXED_BREACHES`, and `UNCHANGED` arrays. With no baseline, every reported breach counts as new. The tool uses native replay with inferdiff v0.2 and trace auditing with 0.1.1.
+
+调用 `replay_trace_bundle` 时，`path` 可指向单个 `.trace.jsonl` 文件或追踪目录。传入 `baseline_dir` 后按相对路径、检测器、问题代码及严重级别比较 P0 和 P1 问题，结果分为新增、已修复及仍存在的问题。省略基准目录时，所有返回的问题均计为新增。工具在 inferdiff v0.2 使用原生重放，在 0.1.1 使用追踪审计。
+
+```json
+{"path": "traces/candidate", "baseline_dir": "traces/baseline"}
+```
+
+### Browse trace resources / 浏览追踪资源
+
+Set `--trace-dir` to expose trace summaries through MCP resources. For example, set the MCP server's `args` to `["--trace-dir", "/absolute/path/to/traces"]`. `resources/list` lists `.trace.jsonl` files under that directory, including nested paths. A file at `nightly/smoke test.trace.jsonl` is listed as `inferdiff://traces/nightly/smoke%20test.trace.jsonl`. Pass the listed URI to `resources/read` for a compact, redacted JSON summary of findings and frame statistics.
+
+设置 `--trace-dir` 可通过 MCP 资源查看追踪摘要。用 `resources/list` 浏览指定目录及其子目录中的 `.trace.jsonl` 文件，再将返回的 URI 传给 `resources/read`，获取脱敏后的问题及帧统计 JSON 摘要。
 
 ## Tests / 测试
 
@@ -106,3 +147,15 @@ python -W error -m unittest discover -s tests -v
 To test without installing, add this repository's `src` and your local inferdiff checkout's `src` to `PYTHONPATH`. Use `;` to join them on Windows or `:` on Linux.
 
 如需直接从源码测试，把本项目与本地 inferdiff 项目的 `src` 都加入 `PYTHONPATH`。Windows 用 `;` 分隔，Linux 用 `:` 分隔。
+
+GitHub Actions builds the wheel and runs the tests against the installed package on Ubuntu and Windows with Python 3.11 and 3.12. GitHub Actions 会在 Ubuntu 和 Windows 上用 Python 3.11 与 3.12 构建 wheel，并安装它来运行测试。
+
+## Releases / 发布
+
+A pushed `v*.*.*` tag must match the package version, for example `v0.2.0` for version `0.2.0`. The release workflow checks and builds the source distribution and wheel, then attaches both to a GitHub Release.
+
+推送的 `v*.*.*` 标签必须与包版本一致，例如 `0.2.0` 对应 `v0.2.0`。发布流程会构建并检查源码包与 wheel，再将两者附加到 GitHub Release。
+
+To enable PyPI publishing, configure the `pypi` GitHub Actions environment and register a GitHub Trusted Publisher in PyPI with this repository's owner and name, workflow `release.yml`, and environment `pypi`. Set the repository's Actions variable `ENABLE_PYPI_PUBLISH` to `true` before pushing the tag. The publish job obtains its credentials through OIDC. [Existing PyPI project](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) · [First PyPI release](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+
+启用 PyPI 发布前，请配置名为 `pypi` 的 GitHub Actions 环境，并在 PyPI 配置 GitHub Trusted Publisher，填写仓库所有者和名称、工作流 `release.yml` 以及环境 `pypi`。推送标签前，将仓库的 Actions 变量 `ENABLE_PYPI_PUBLISH` 设为 `true`。发布任务通过 OIDC 获取凭证。
