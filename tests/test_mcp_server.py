@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -16,12 +17,14 @@ from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
+from xml.etree import ElementTree
 
 from inferdiff.recorder import record_stream
 
 
 ENV_KEY = "fixture-environment-83574"
 AMBIENT_KEY = "fixture-ambient-44828"
+CI_KEY = "fixture-ci-78231"
 DIRECT_KEY = "fixture-direct-48503"
 QUERY_SECRET = "|fixture-query-96614"
 TRACE_KEY = "fixture-trace-92106"
@@ -65,6 +68,36 @@ def _tool_delta(index, name, arguments):
         "type": "function",
         "function": {"name": name, "arguments": arguments},
     }
+
+
+@contextmanager
+def proxy_endpoint(routes):
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            requests.append((self.path, dict(self.headers)))
+            status, headers, data = routes.get(self.path, (404, {}, {}))
+            body = json.dumps(data).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", requests
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def _completion(request, *, truncated, echoed_values):
@@ -277,6 +310,7 @@ class MCPClient:
             "ANTHROPIC_API_KEY": AMBIENT_KEY,
             "GEMINI_API_KEY": AMBIENT_KEY,
             "GOOGLE_API_KEY": AMBIENT_KEY,
+            "LLM_API_KEY": CI_KEY,
             "NO_PROXY": "127.0.0.1,localhost",
         })
         launcher = ["-c", OFFLINE_SERVER] if offline else ["-m", "inferdiff_mcp.server"]
@@ -397,7 +431,7 @@ class MCPServerTests(unittest.TestCase):
                 with MCPClient() as client:
                     initialized = client.initialize(version)
                     self.assertEqual(initialized["protocolVersion"], version)
-                    self.assertEqual(initialized["serverInfo"]["name"], "inferdiff-mcp")
+                    self.assertEqual(initialized["serverInfo"], {"name": "inferdiff-mcp", "version": "0.3.0"})
                     self.assertIn("tools", initialized["capabilities"])
                     self.assertIn("prompts", initialized["capabilities"])
                     self.assertEqual(initialized["capabilities"]["resources"], {})
@@ -407,12 +441,26 @@ class MCPServerTests(unittest.TestCase):
                     self.assertEqual({tool["name"] for tool in tools}, {
                         "doctor_endpoint", "compare_endpoints", "audit_trace_file", "export_issue_report",
                         "rank_endpoints", "replay_trace_bundle", "probe_catalog", "audit_sse_text",
+                        "inspect_proxy_status", "generate_ci_config", "render_badge_svg",
                     })
                     for tool in tools:
                         schema = tool["inputSchema"]
                         self.assertEqual(schema["type"], "object")
                         self.assertIsInstance(schema["properties"], dict)
                         self.assertTrue(tool["description"])
+                    schemas = {tool["name"]: tool["inputSchema"] for tool in tools}
+                    proxy = schemas["inspect_proxy_status"]
+                    self.assertEqual(proxy["required"], [])
+                    self.assertEqual(proxy["properties"]["proxy_url"]["default"], "http://127.0.0.1:8787")
+                    self.assertEqual(proxy["properties"]["breaches_only"]["type"], "boolean")
+                    ci = schemas["generate_ci_config"]
+                    self.assertEqual(ci["required"], ["target"])
+                    self.assertEqual(set(ci["properties"]["target"]["enum"]), {"github-actions", "gitlab-ci", "pre-commit"})
+                    self.assertEqual(ci["properties"]["endpoint"]["default"], "https://api.example.com/v1")
+                    badge = schemas["render_badge_svg"]
+                    self.assertEqual(badge["required"], ["summary"])
+                    self.assertEqual(badge["properties"]["summary"]["type"], "object")
+                    self.assertEqual(badge["properties"]["label"]["default"], "inferdiff")
                     prompts = client.request("prompts/list")["result"]["prompts"]
                     self.assertIn("verify_streaming_contract", {prompt["name"] for prompt in prompts})
                     result = client.request("prompts/get", {"name": "verify_streaming_contract"})["result"]
@@ -422,6 +470,200 @@ class MCPServerTests(unittest.TestCase):
                         -32602,
                     )
                 self.assertCleanExit(client)
+
+    def test_inspect_proxy_status_filters_findings_and_redacts_wire_data(self):
+        private_upstream = "https://relay.internal.example/private"
+        provider_key = "sk-" + "proxy-fixture"
+        bearer = "proxy-bearer-fixture"
+        p0 = {"detector_id": "D1", "severity": "P0", "message": f"Bearer {bearer} at {private_upstream}"}
+        encoded_bearer = "encoded-bearer-fixture"
+        p1 = {"detector_id": "D4", "severity": "P1", "message": f"Bearer%20{encoded_bearer}"}
+        p2 = {"detector_id": "D8", "severity": "P2"}
+        events = [
+            {"id": "proxy_p0", "p0_breaches": 1, "p1_warnings": 0, "ttft_ms": 83,
+             "primary_failure_reason": "Relay failure at private-upstream.example"},
+            {"id": "proxy_p1", "findings": [p1, p2]},
+            {"id": "proxy_clean", "p0_breaches": 0, "p1_warnings": 0, "findings": [p2]},
+        ]
+        status = {"requests_total": 3, "recent_events": events, "upstream_url": private_upstream}
+        event = {
+            **events[0], "findings": [p0, p2], "api_key": provider_key,
+            "evidence": {"headers": {"authorization": f"Bearer {DIRECT_KEY}"}, "upstream": private_upstream},
+            "path": f"/v1/key/{TRACE_KEY}",
+            "frames": [{"seq": 1, "raw_wire": TRACE_STATUS_SECRET}],
+        }
+        routes = {
+            "/_inferdiff/status": (200, {}, status),
+            "/_inferdiff/event/proxy_p0": (200, {}, event),
+        }
+        with proxy_endpoint(routes) as (url, requests), MCPClient("--no-allow-private-urls") as client:
+            client.initialize("2025-03-26")
+            snapshot = self.tool_data(client.call("inspect_proxy_status", proxy_url=url))
+            self.assertEqual(snapshot["status"]["requests_total"], 3)
+            self.assertEqual([item["id"] for item in snapshot["status"]["recent_events"]], [
+                "proxy_p0", "proxy_p1", "proxy_clean",
+            ])
+            self.assertNotIn("event", snapshot)
+            detail = self.tool_data(client.call(
+                "inspect_proxy_status", proxy_url=url.replace("127.0.0.1", "localhost"),
+                event_id="proxy_p0", breaches_only=True,
+            ))
+            recent = detail["status"]["recent_events"]
+            self.assertEqual([item["id"] for item in recent], ["proxy_p0", "proxy_p1"])
+            self.assertEqual([item["severity"] for item in recent[1]["findings"]], ["P1"])
+            self.assertEqual(detail["event"]["id"], "proxy_p0")
+            self.assertEqual(detail["event"]["ttft_ms"], 83)
+            self.assertIn("D1", {finding["detector_id"] for finding in detail["event"]["findings"]})
+        self.assertEqual([path for path, _ in requests], [
+            "/_inferdiff/status", "/_inferdiff/status", "/_inferdiff/event/proxy_p0",
+        ])
+        self.assertTrue(all("authorization" not in {key.lower() for key in headers} for _, headers in requests))
+        self.assertRedacted(bytes(client.stdout + client.stderr),
+                            private_upstream, "relay.internal.example", provider_key, bearer, DIRECT_KEY,
+                            TRACE_KEY, TRACE_STATUS_SECRET, AMBIENT_KEY, encoded_bearer, "private-upstream.example")
+        self.assertCleanExit(client)
+
+    def test_inspect_proxy_status_rejects_invalid_urls_and_events_before_network_io(self):
+        with MCPClient("--allow-private-urls", offline=True) as client:
+            client.initialize("2025-03-26")
+            for url in (
+                "http://169.254.169.254", "https://evil.example", "http://127.1", "http://127.0.0.2",
+                "http://localhost.evil.example", "http://[::ffff:127.0.0.1]", "http://localhost:0",
+                f"http://{DIRECT_KEY}@localhost", f"http://localhost?key={DIRECT_KEY}",
+            ):
+                with self.subTest(url=url):
+                    result = client.call("inspect_proxy_status", proxy_url=url)
+                    self.assertTrue(result["isError"], result)
+                    error = _strict_loads(result["content"][0]["text"])
+                    self.assertEqual(error["code"], "invalid_proxy_url")
+                    self.assertTrue(error["message"])
+            for bad_id in ("..", "../status", "%2e%2e", "id?token=x"):
+                result = client.call("inspect_proxy_status", event_id=bad_id)
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(_strict_loads(result["content"][0]["text"])["code"], "invalid_event_id")
+            self.assertTrue(client.call("inspect_proxy_status", breaches_only="true")["isError"])
+        self.assertRedacted(bytes(client.stdout + client.stderr), DIRECT_KEY)
+        self.assertCleanExit(client)
+
+    def test_inspect_proxy_status_refuses_redirects_and_reports_missing_events(self):
+        destination = "https://redirect.internal.example/private"
+        cases = (
+            ({"/_inferdiff/status": (302, {"Location": destination}, {"msg": DIRECT_KEY})},
+             {}, ["/_inferdiff/status"]),
+            ({"/_inferdiff/status": (200, {}, {"recent_events": []})}, {"event_id": "missing"},
+             ["/_inferdiff/status", "/_inferdiff/event/missing"]),
+        )
+        for routes, options, paths in cases:
+            with proxy_endpoint(routes) as (url, requests), MCPClient() as client:
+                client.initialize("2025-03-26")
+                result = client.call("inspect_proxy_status", proxy_url=url, **options)
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(_strict_loads(result["content"][0]["text"])["code"], "proxy_http_error")
+            self.assertEqual([path for path, _ in requests], paths)
+            self.assertRedacted(bytes(client.stdout + client.stderr), destination, DIRECT_KEY)
+            self.assertCleanExit(client)
+
+    def test_generate_ci_config_renders_three_yaml_targets_and_uses_secret_placeholders(self):
+        targets = {
+            "github-actions": (".github/workflows/inferdiff-canary.yml", (
+                r'^"on":\n  workflow_dispatch: \{\}$', r"^jobs:\n  canary:\n    runs-on: .+\n    steps:$",
+                r"^          OPENAI_API_KEY: \$\{\{ secrets\.LLM_API_KEY \}\}$",
+            )),
+            "gitlab-ci": (".gitlab-ci.yml", (
+                r"^inferdiff-canary:\n  image: python:.+\n  variables:$", r"^  script:\n    - \|$",
+                r'OPENAI_API_KEY="\$LLM_API_KEY"',
+            )),
+            "pre-commit": (".pre-commit-config.yaml", (
+                r"^repos:\n  - repo: local\n    hooks:\n      - id: inferdiff-canary$", r"^        pass_filenames: false$",
+                r'os\.environ\.get\("LLM_API_KEY", ""\)',
+            )),
+        }
+        endpoint, model = "https://api.example.net/v1", 'provider/model: "stable" # tag'
+        with MCPClient(offline=True) as client:
+            client.initialize("2025-03-26")
+            for target, (path, required) in targets.items():
+                with self.subTest(target=target):
+                    result = self.tool_data(client.call("generate_ci_config", target=target))
+                    self.assertEqual(set(result), {"target", "default_path", "yaml", "notes"})
+                    self.assertEqual((result["target"], result["default_path"]), (target, path))
+                    self.assertTrue(result["notes"])
+                    self.assertIn("https://api.example.com/v1", result["yaml"])
+                    for pattern in required:
+                        self.assertRegex(result["yaml"], re.compile(pattern, re.M))
+                    self.assertTrue(result["yaml"].endswith("\n"))
+                    self.assertNotIn("\t", result["yaml"])
+                    self.assertNotIn("inferdiff>=0.2", result["yaml"])
+            for target in targets:
+                result = self.tool_data(client.call(
+                    "generate_ci_config", target=target, endpoint=endpoint, model=model, profile="relay",
+                ))
+                scalars = [json.loads(item) for item in re.findall(r'[:\-] ("(?:[^"\\]|\\.)*")$', result["yaml"], re.M)]
+                self.assertIn(endpoint, scalars)
+                self.assertIn(f"--model={model}" if target == "pre-commit" else model, scalars)
+                self.assertIn("--profile=relay" if target == "pre-commit" else "relay", scalars)
+        self.assertRedacted(bytes(client.stdout + client.stderr), DIRECT_KEY, AMBIENT_KEY, ENV_KEY, CI_KEY)
+        self.assertCleanExit(client)
+
+    def test_generate_ci_config_rejects_credentials_and_ci_expressions(self):
+        sample_key = "sk-" + "ci-private-fixture"
+        provider_token = "glpat-" + "ci-private-fixture"
+        path_token = "ci-opaque-path-fixture"
+        with MCPClient(offline=True) as client:
+            client.initialize("2025-03-26")
+            for target in ("github-actions", "gitlab-ci", "pre-commit"):
+                for options in (
+                    {"endpoint": f"https://user:{DIRECT_KEY}@api.example.com/v1"},
+                    {"endpoint": f"https://api.example.com/v1?api_key={DIRECT_KEY}"},
+                    {"endpoint": f"https://api.example.com/v1/{sample_key}"},
+                    {"endpoint": f"https://api.example.com/v1/%6bey/{path_token}"},
+                    {"endpoint": f"https://api.example.com/v1/sig/{path_token}"},
+                    {"model": AMBIENT_KEY},
+                    {"model": CI_KEY},
+                    {"model": provider_token},
+                ):
+                    result = client.call("generate_ci_config", target=target, **options)
+                    self.assertTrue(result["isError"], result)
+            self.assertTrue(client.call("generate_ci_config", target="github-actions", model="${{ github.token }}")["isError"])
+            self.assertTrue(client.call("generate_ci_config", target="unsupported")["isError"])
+        self.assertRedacted(bytes(client.stdout + client.stderr), DIRECT_KEY, AMBIENT_KEY, CI_KEY,
+                            sample_key, provider_token, path_token, "github.token")
+        self.assertCleanExit(client)
+
+    def test_render_badge_svg_escapes_text_and_colors_doctor_grades(self):
+        label = '<script> & "models"'
+        private_upstream = "https://relay.internal.example/private"
+        cases = (("A+", "PASS", "#047857"), ("C", "WARN", "#b45309"), ("F", "FAIL", "#be123c"))
+        with MCPClient(offline=True) as client:
+            client.initialize("2025-03-26")
+            for grade, status, color in cases:
+                with self.subTest(grade=grade):
+                    result = self.tool_data(client.call(
+                        "render_badge_svg", summary={"grade": grade, "target_url": private_upstream, "api_key": DIRECT_KEY},
+                        label=label,
+                    ))
+                    self.assertEqual(set(result), {"svg", "byte_length", "grade", "status"})
+                    self.assertEqual((result["grade"], result["status"]), (grade, status))
+                    svg = result["svg"]
+                    self.assertEqual(result["byte_length"], len(svg.encode("utf-8")))
+                    self.assertLess(result["byte_length"], 3 * 1024)
+                    root = ElementTree.fromstring(svg)
+                    self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+                    self.assertIn(label, list(root.itertext()))
+                    self.assertIn(color, {node.get("fill") for node in root.iter()})
+                    self.assertIn("&lt;script&gt;", svg)
+                    self.assertNotIn("<script>", svg)
+            secret_label = self.tool_data(client.call(
+                "render_badge_svg", summary={"grade": "A+", "api_key": DIRECT_KEY},
+                label=f"{private_upstream} Bearer {DIRECT_KEY}",
+            ))
+            self.assertIn("inferdiff", secret_label["svg"])
+            long_label = self.tool_data(client.call("render_badge_svg", summary={"grade": "A"}, label="界" * 2500))
+            self.assertLess(long_label["byte_length"], 3 * 1024)
+            ElementTree.fromstring(long_label["svg"])
+            for summary in ({}, {"grade": DIRECT_KEY}, {"grade": []}, "{}"):
+                self.assertTrue(client.call("render_badge_svg", summary=summary)["isError"])
+        self.assertRedacted(bytes(client.stdout + client.stderr), private_upstream, DIRECT_KEY)
+        self.assertCleanExit(client)
 
     def test_batch_after_version_negotiation(self):
         batch = [

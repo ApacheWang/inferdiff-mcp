@@ -20,7 +20,10 @@ import tempfile
 from typing import Any
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit, urlunsplit
 
+from .badge import DEFAULT_BADGE_LABEL, BadgeError, render_badge_svg
+from .ci import CI_TARGETS, DEFAULT_CI_ENDPOINT, DEFAULT_CI_MODEL, CIConfigError, generate_ci_config
 from .offline import PROBE_CATALOG, replay_trace_bundle
+from .proxy import DEFAULT_PROXY_URL, ProxyError, inspect_proxy_status
 from .sse import SSE_DIALECTS, audit_sse_text
 
 
@@ -33,6 +36,11 @@ _PROTOCOL_AUTH = {
 _GRADE_ORDER = {grade: index for index, grade in enumerate(("A+", "A", "B", "C", "F"))}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _URL_TEXT = re.compile(r"https?://[^\s<>\"'`\\|]+", re.IGNORECASE)
+_URL_PATH_SECRET = re.compile(
+    r"/(?:key|(?:x[-_])?api[-_]?key|(?:access|auth|refresh|session)?[-_]?token|"
+    r"bearer|secret|password|sig(?:nature)?)[/=:]([^/?#\s]+)",
+    re.IGNORECASE,
+)
 _CREDENTIAL_FIELD = re.compile(
     r"(?:^|[-_.])(?:api[-_]?key|(?:access|auth|refresh|session|id)?[-_]?token|secret|password|passwd|"
     r"authorization|auth|credential[s]?|cookie|bearer|signature|sig|private[-_]?key)(?:$|[-_.])",
@@ -42,6 +50,7 @@ _AUTH_TEXT = re.compile(r"(?i)\b(?:bearer|basic)[ \t]+([A-Za-z0-9._~+/=%-]+)")
 _SECRET_SHAPES = re.compile(
     r"\bsk-[A-Za-z0-9_-]+|\b(?:rk|pk)-[A-Za-z0-9_-]{12,}\b|\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}\b|"
     r"\bAIza[A-Za-z0-9_-]{20,}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\bAKIA[A-Z0-9]{16}\b|"
+    r"\b(?:glpat-|hf_|npm_|shpat_|shpca_|shppa_|sk_live_|sk_test_|pypi-)[A-Za-z0-9_-]{8,}\b|"
     r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"
 )
 _SECRET_ASSIGNMENT = re.compile(
@@ -50,7 +59,7 @@ _SECRET_ASSIGNMENT = re.compile(
     r"([\"']?\s*[:=]\s*)(\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'[^'\r\n]*'|[^\s\"'`<>&;,}{\[\]]+)"
 )
 _REDACTED = "[redacted]"
-_AMBIENT_KEY_NAMES = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
+_AMBIENT_KEY_NAMES = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "LLM_API_KEY")
 
 
 def _string(description: str, **constraints: Any) -> dict[str, Any]:
@@ -151,6 +160,33 @@ _TOOLS = [
         "description": "List all inferdiff canary probes and offline detectors, their severities, and recommended profiles. Runs without network access.",
         "inputSchema": _schema({}, []),
     },
+    {
+        "name": "inspect_proxy_status",
+        "description": "Read a local inferdiff proxy's dashboard status and optional event details with redacted D1–D4 findings.",
+        "inputSchema": _schema({
+            "proxy_url": _string("HTTP(S) origin on 127.0.0.1, localhost, or [::1].", format="uri", default=DEFAULT_PROXY_URL),
+            "event_id": _string("Event ID from the proxy's recent events."),
+            "breaches_only": {"type": "boolean", "description": "Show only recent events with P0 or P1 findings.", "default": False},
+        }, []),
+    },
+    {
+        "name": "generate_ci_config",
+        "description": "Generate YAML for GitHub Actions, GitLab CI, or pre-commit using an API key environment variable.",
+        "inputSchema": _schema({
+            "target": _string("CI system or pre-commit hook to configure.", enum=list(CI_TARGETS)),
+            "endpoint": _string("HTTP(S) endpoint without credentials, query, or fragment.", format="uri", default=DEFAULT_CI_ENDPOINT),
+            "model": _MODEL,
+            "profile": _PROFILE,
+        }, ["target"]),
+    },
+    {
+        "name": "render_badge_svg",
+        "description": "Render a compact, self-contained SVG shield from the grade in a doctor summary.",
+        "inputSchema": _schema({
+            "summary": {"type": "object", "description": "Doctor summary JSON containing a grade."},
+            "label": _string("Label shown next to the grade.", default=DEFAULT_BADGE_LABEL),
+        }, ["summary"]),
+    },
 ]
 _TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in _TOOLS}
 
@@ -175,6 +211,7 @@ def _url_secrets(url: str) -> set[str]:
             secret_values.add(value or key)
             secret_values.add(unquote_plus(value or key))
     secret_values.update(unquote(part) for part in (parsed.username, parsed.password, parsed.fragment) if part)
+    secret_values.update(_URL_PATH_SECRET.findall(unquote(parsed.path)))
     return secret_values
 
 
@@ -201,7 +238,7 @@ def _collect_secrets(value: Any) -> set[str]:
                             secrets.add(os.environ.get(child, "").strip())
                     elif _CREDENTIAL_FIELD.search(key):
                         secrets.add(child.strip())
-                    if key in ("url", "url_a", "url_b") or child.lower().startswith(("http://", "https://")):
+                    if key in ("url", "url_a", "url_b", "path") or child.lower().startswith(("http://", "https://")):
                         secrets.update(_url_secrets(child))
                 pending.append(child)
         elif isinstance(item, (list, tuple)):
@@ -272,13 +309,19 @@ def _validated_object(schema: dict[str, Any], arguments: Any) -> dict[str, Any]:
         if key not in arguments:
             raise _InputError(f"Missing required argument: {key}.")
     for key, value in arguments.items():
-        if schema["properties"][key]["type"] == "array":
+        value_type = schema["properties"][key]["type"]
+        if value_type == "array":
             if not isinstance(value, list) or not 2 <= len(value) <= 5:
                 raise _InputError("endpoints must contain two to five objects.")
             for endpoint in value:
                 _validated_object(_RANK_TARGET, endpoint)
-            continue
-        if not isinstance(value, str) or not value.strip() or "\0" in value:
+        elif value_type == "boolean":
+            if not isinstance(value, bool):
+                raise _InputError(f"{key} must be a boolean.")
+        elif value_type == "object":
+            if not isinstance(value, dict):
+                raise _InputError(f"{key} must be a JSON object.")
+        elif not isinstance(value, str) or not value.strip() or "\0" in value:
             raise _InputError(f"{key} must be a non-empty string.")
     if arguments.get("profile", "quick") not in _PROFILES:
         raise _InputError("profile must be quick, full, or relay.")
@@ -353,6 +396,10 @@ def _text_result(data: dict[str, Any], *extras: str) -> dict[str, Any]:
 
 def _tool_error(message: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
+def _proxy_error(code: str, message: str) -> dict[str, Any]:
+    return _tool_error(json.dumps({"code": code, "message": message}))
 
 
 def _live_protocol_error(protocol: str, secrets: set[str]) -> dict[str, Any] | None:
@@ -846,8 +893,28 @@ class ToolRegistry:
                     Path(arguments["path"]), baseline, collect_secrets=_collect_secrets, secrets=secrets,
                 )
                 return _text_result(_Redactor(secrets).value(data))
+            if name == "inspect_proxy_status":
+                return _text_result(inspect_proxy_status(
+                    arguments.get("proxy_url", DEFAULT_PROXY_URL), arguments.get("event_id"),
+                    arguments.get("breaches_only", False), timeout=self.timeout,
+                    redact=lambda data, source: _Redactor(secrets | _collect_secrets((data, source))).value(data),
+                ))
+            if name == "generate_ci_config":
+                return _text_result(generate_ci_config(
+                    arguments["target"], arguments.get("endpoint", DEFAULT_CI_ENDPOINT),
+                    arguments.get("model", DEFAULT_CI_MODEL), arguments.get("profile", "quick"),
+                    redact=_Redactor(secrets).text,
+                ))
+            if name == "render_badge_svg":
+                return _text_result(render_badge_svg(
+                    arguments["summary"], arguments.get("label", DEFAULT_BADGE_LABEL), redact=_Redactor(secrets).text,
+                ))
             return self._offline(name, arguments, secrets)
-        except _InputError as exc:
+        except ProxyError as exc:
+            return _proxy_error(exc.code, str(exc))
+        except (_InputError, CIConfigError, BadgeError) as exc:
+            if name == "inspect_proxy_status":
+                return _proxy_error("invalid_arguments", str(exc))
             return _tool_error(str(exc))
         except ImportError:
             return _tool_error("The installed inferdiff package is unavailable or incompatible. Install inferdiff >= 0.1.1.")
@@ -856,4 +923,10 @@ class ToolRegistry:
                 return _tool_error("inferdiff could not run the endpoint checks. Verify the endpoint, model, and authentication.")
             if name == "audit_sse_text":
                 return _tool_error("Could not audit the pasted stream. Check the SSE or trace JSONL format.")
+            if name == "inspect_proxy_status":
+                return _proxy_error("proxy_inspection_failed", "Could not inspect the local proxy.")
+            if name == "generate_ci_config":
+                return _tool_error("Could not generate the CI configuration.")
+            if name == "render_badge_svg":
+                return _tool_error("Could not render the badge.")
             return _tool_error("inferdiff could not read or process the trace. Verify its format and permissions.")

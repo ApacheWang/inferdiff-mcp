@@ -92,6 +92,9 @@ Cursor and Windsurf can forward an existing environment variable using `"env": {
 | `audit_trace_file` | Offline P0/P1 findings and frame statistics for a local `.trace.jsonl` at `trace_path`. / 离线分析 `trace_path` 指向的本地追踪文件，返回 P0/P1 问题和帧统计。 |
 | `audit_sse_text` | Accepts raw SSE or `.trace.jsonl` contents as `text` and an optional `dialect`. Returns a grade, detected protocol, frame count, findings, and a redacted issue summary of at most 25 lines. Runs offline. / 离线审计粘贴到 `text` 的 SSE 或 `.trace.jsonl` 内容，返回评级、协议、帧数、问题及最多 25 行的脱敏说明。 |
 | `replay_trace_bundle` | Offline breach diff for a trace file or directory, with an optional baseline directory. / 离线分析追踪文件或目录，并可与基准目录比较协议问题。 |
+| `inspect_proxy_status` | Redacted status and optional event details from a running loopback `inferdiff proxy`. Set `breaches_only` to focus on recent P0/P1 events. / 查看本机代理的脱敏状态及指定事件。设置 `breaches_only` 可聚焦近期 P0/P1 问题。 |
+| `generate_ci_config` | YAML, a suggested file path, and setup notes for `github-actions`, `gitlab-ci`, or `pre-commit`. / 生成 GitHub Actions、GitLab CI 或 pre-commit 的 YAML、建议保存路径和配置说明。 |
+| `render_badge_svg` | Self-contained SVG badge under 3 KiB from a `doctor` JSON summary, with its grade, status, and byte length. / 根据 `doctor` JSON 摘要生成小于 3 KiB 的独立 SVG 徽章，并返回评级、状态和字节数。 |
 | `probe_catalog` | Descriptions, severities, and recommended profiles for canaries C1–C10 and detectors D1–D8. Takes an empty arguments object and runs offline. / 离线列出 C1–C10 检查项和 D1–D8 检测器的说明、严重级别与推荐配置，参数为 `{}`。 |
 | `export_issue_report` | Redacted GitHub Issue or support ticket repro block of at most 25 lines from `trace_path`. / 根据本地追踪文件生成最多 25 行的脱敏复现说明。 |
 
@@ -103,9 +106,9 @@ Clients with MCP prompt support can also load `verify_streaming_contract`. 支�
 
 For a comparison with separate credentials, use `api_key_env_a` and `api_key_env_b`. 两个对比接口使用不同密钥时，可分别设置 `api_key_env_a` 和 `api_key_env_b`。
 
-Private and loopback endpoints are enabled by default for local development. Add `"--no-allow-private-urls"` to `args` to restrict checks to public endpoints. `"--timeout", "30"` sets the per-request network timeout in seconds (default 30).
+Live endpoint checks allow private and loopback endpoints by default for local development. Add `"--no-allow-private-urls"` to `args` to restrict those checks to public endpoints. `"--timeout", "30"` sets the per-request network timeout in seconds (default 30).
 
-默认允许访问私网和回环地址，便于本地调试。在 `args` 中加入 `"--no-allow-private-urls"` 可限制为公网接口。`"--timeout", "30"` 设置每次请求的网络超时，默认 30 秒。
+在线接口检查默认可访问私网和回环地址，便于本地调试。在 `args` 中加入 `"--no-allow-private-urls"` 可将这类检查限制为公网接口。`"--timeout", "30"` 设置每次请求的网络超时，默认 30 秒。
 
 ### Rank endpoints / 接口排名
 
@@ -139,6 +142,22 @@ Pass a `.trace.jsonl` file or a directory of traces as `path` to `replay_trace_b
 {"path": "traces/candidate", "baseline_dir": "traces/baseline"}
 ```
 
+### Inspect a running proxy / 查看运行中的代理
+
+Run an `inferdiff proxy` that serves the dashboard API with its dashboard enabled. Call `inspect_proxy_status` with `{ "breaches_only": true }` to see the status and recent P0/P1 events. Pass a recent event's `id` as `event_id` to get its D1–D4 findings and frame metadata. The default `proxy_url` is `http://127.0.0.1:8787`. The tool accepts only loopback origins (`127.0.0.1`, `localhost`, or `[::1]`) and redacts sensitive fields. An MCP server using inferdiff 0.1.1 can inspect a compatible proxy running separately, such as one from inferdiff v0.2.
+
+启动提供仪表盘 API 的 `inferdiff proxy`，并保持仪表盘开启。以 `{ "breaches_only": true }` 调用 `inspect_proxy_status` 可查看状态和近期 P0/P1 事件。传入某个事件的 `id` 作为 `event_id`，可查看 D1–D4 检测结果和帧元数据。`proxy_url` 默认是 `http://127.0.0.1:8787`，仅接受回环地址，并对敏感内容脱敏。使用 inferdiff 0.1.1 的 MCP 服务也能检查单独运行的兼容代理，例如 inferdiff v0.2 的代理。
+
+### Generate CI and badges / 生成 CI 配置和徽章
+
+Call `generate_ci_config` with a `target`, then save its `yaml` to `default_path` or merge it into an existing config. Set `endpoint` to an HTTP(S) base URL with no credentials, query, or fragment. The default is `https://api.example.com/v1`. Omit `model` to let inferdiff discover it. `profile` defaults to `quick` and also accepts `relay` or `full`. Configure `LLM_API_KEY` in the target environment if authentication is required. The pre-commit hook runs a live check on commit.
+
+向 `generate_ci_config` 传入 `target`，再将返回的 `yaml` 保存到 `default_path` 或合并到现有配置。`endpoint` 应为不含凭据、查询参数或片段的 HTTP(S) 地址，默认是 `https://api.example.com/v1`。省略 `model` 时由 inferdiff 自动查找，`profile` 默认为 `quick`，也支持 `relay` 或 `full`。需要鉴权时，在目标环境中配置 `LLM_API_KEY`。pre-commit 钩子会在提交时运行在线检查。
+
+Pass a `doctor_endpoint` result or `inferdiff doctor` JSON summary as `summary` to `render_badge_svg`. Save `svg` to a file to display it in a README. The label defaults to `inferdiff`, which also replaces labels containing URLs or recognizable credentials. Grades A+ and A show `PASS`, B and C show `WARN`, and F shows `FAIL`.
+
+将 `doctor_endpoint` 的结果或 `inferdiff doctor` 的 JSON 摘要作为 `summary` 传给 `render_badge_svg`。把返回的 `svg` 保存为文件后可在 README 中引用。标签默认是 `inferdiff`，包含网址或可识别凭据的标签也会使用默认值。A+ 和 A 显示 `PASS`，B 和 C 显示 `WARN`，F 显示 `FAIL`。
+
 ### Browse trace resources / 浏览追踪资源
 
 Set `--trace-dir` to expose trace summaries through MCP resources. For example, set the MCP server's `args` to `["--trace-dir", "/absolute/path/to/traces"]`. `resources/list` lists `.trace.jsonl` files under that directory, including nested paths. A file at `nightly/smoke test.trace.jsonl` is listed as `inferdiff://traces/nightly/smoke%20test.trace.jsonl`. Pass the listed URI to `resources/read` for a compact, redacted JSON summary of findings and frame statistics.
@@ -159,9 +178,9 @@ GitHub Actions builds the wheel and runs the tests against the installed package
 
 ## Releases / 发布
 
-A pushed `v*.*.*` tag must match the package version, for example `v0.2.0` for version `0.2.0`. The release workflow checks and builds the source distribution and wheel, then attaches both to a GitHub Release.
+A pushed `v*.*.*` tag must match the package version, for example `v0.3.0` for version `0.3.0`. The release workflow checks and builds the source distribution and wheel, then attaches both to a GitHub Release.
 
-推送的 `v*.*.*` 标签必须与包版本一致，例如 `0.2.0` 对应 `v0.2.0`。发布流程会构建并检查源码包与 wheel，再将两者附加到 GitHub Release。
+推送的 `v*.*.*` 标签必须与包版本一致，例如 `0.3.0` 对应 `v0.3.0`。发布流程会构建并检查源码包与 wheel，再将两者附加到 GitHub Release。
 
 To enable PyPI publishing, configure the `pypi` GitHub Actions environment and register a GitHub Trusted Publisher in PyPI with this repository's owner and name, workflow `release.yml`, and environment `pypi`. Set the repository's Actions variable `ENABLE_PYPI_PUBLISH` to `true` before pushing the tag. The publish job obtains its credentials through OIDC. [Existing PyPI project](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) · [First PyPI release](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 
